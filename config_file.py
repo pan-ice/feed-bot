@@ -11,10 +11,10 @@ import re
 from tomlkit import TOMLDocument, aot, array, inline_table, parse, table
 from tomlkit.items import AoT, InlineTable, Item, Table
 
-from .config import FeedBotConfig, GroupAdminEntry, MAX_SIGN_BASE_POINTS
+from .config import FeedBotConfig, GroupAdminEntry, LEGACY_SIGN_CAP_KEY, MAX_SIGN_BASE_POINTS
+from .group_rules import validate_quiet_hours
 
 CONFIG_PATH = Path(__file__).resolve().with_name("config.toml")
-QUIET_HOURS_PATTERN = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d\s*-\s*(?:[01]?\d|2[0-3]):[0-5]\d", re.ASCII)
 
 
 def _comment(item: Item, text: str) -> None:
@@ -112,20 +112,22 @@ class FeedConfigFile:
 
             raw = document.unwrap()
             for name, changes in settings.items():
-                if name not in FeedBotConfig.model_fields or not isinstance(changes, dict):
+                if name == "plugin" or name not in FeedBotConfig.model_fields or not isinstance(changes, dict):
                     raise ValueError("包含不可编辑的配置项。")
                 fields = FeedBotConfig.model_fields[name].annotation.model_fields
-                if "config_version" in changes or changes.keys() - fields.keys():
+                if changes.keys() - fields.keys():
                     raise ValueError("包含不可编辑的配置项。")
                 raw.setdefault(name, {}).update(changes)
+            sign_changes = settings.get("sign", {})
+            replace_sign_cap = "max_sign_points" in sign_changes
+            if replace_sign_cap:
+                raw["sign"].pop(LEGACY_SIGN_CAP_KEY, None)
 
             config = FeedBotConfig.model_validate(raw)
-            if "base_points" in settings.get("sign", {}) and not 0 <= config.sign.base_points <= MAX_SIGN_BASE_POINTS:
+            if "base_points" in sign_changes and not 0 <= config.sign.base_points <= MAX_SIGN_BASE_POINTS:
                 raise ValueError(f"签到基础积分必须在 0–{MAX_SIGN_BASE_POINTS:,} 之间。")
             if "quiet_hours" in settings.get("bot_attr", {}):
-                period = config.bot_attr.quiet_hours.strip()
-                if period and not QUIET_HOURS_PATTERN.fullmatch(period):
-                    raise ValueError("安静时段须为有效的 24 小时时间，例如 23:00-08:00；留空表示不限。")
+                config.bot_attr.quiet_hours = validate_quiet_hours(config.bot_attr.quiet_hours)
             if "group_admins" in settings.get("filter", {}):
                 ids = [group.gid() for group in config.filter.group_admins]
                 if any(not group_id or re.search(r"[\s,，:|]", group_id) for group_id in ids):
@@ -139,6 +141,8 @@ class FeedConfigFile:
                     document[name] = table()
                 section = document.item(name)
                 values = validated[name]
+                if name == "sign" and replace_sign_cap and LEGACY_SIGN_CAP_KEY in section:
+                    del section[LEGACY_SIGN_CAP_KEY]
                 for key in changes:
                     if name == "filter" and key == "group_admins":
                         _replace_group_entries(section, config.filter.group_admins)

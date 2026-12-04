@@ -5,7 +5,7 @@
     {
       "id": "feed-studio",
       "title": "投喂管理",
-      "description": "群状态、商店、成员记录、群授权和基础配置",
+      "description": "群状态与独立规则、商店、成员记录、群授权和基础配置",
       "placement": "sidebar",
       "icon": "list",
       "mode": "custom",
@@ -40,9 +40,30 @@
         }
       },
       "actions": {
+        "save_group_rules": {
+          "api": "feed_webui_save_group_rules",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "overrides": {
+              "type": "object",
+              "required": true,
+              "properties": {
+                "base_points": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                "consecutive_bonus": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+                "max_sign_points": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+                "initial_satiety": {"type": "number", "minimum": 0, "maximum": 100},
+                "satiety_decay_rate": {"type": "number", "minimum": 0},
+                "seek_feed_threshold": {"type": "number", "minimum": 0, "maximum": 100},
+                "seek_feed_cooldown": {"type": "number", "minimum": 0},
+                "quiet_hours": {"type": "string", "max_length": 64},
+                "mute_commands": {"type": "boolean"}
+              }
+            }
+          }
+        },
         "save_settings": {
           "api": "feed_webui_save_settings",
-          "confirmation": "将更改写入投喂插件的 config.toml。修改签到基础积分会清除旧覆盖；停用插件后需从插件管理重新启用。",
+          "confirmation": "将更改写入投喂插件的 config.toml。修改签到基础积分会清除旧覆盖。",
           "parameters": {
             "revision": {"type": "string", "required": true, "max_length": 64},
             "apply_sign_default": {"type": "boolean"},
@@ -50,10 +71,6 @@
               "type": "object",
               "required": true,
               "properties": {
-                "plugin": {
-                  "type": "object",
-                  "properties": {"enabled": {"type": "boolean"}}
-                },
                 "admin": {
                   "type": "object",
                   "properties": {
@@ -65,7 +82,7 @@
                   "properties": {
                     "base_points": {"type": "integer", "minimum": 0, "maximum": 1000000},
                     "consecutive_bonus": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
-                    "max_consecutive_bonus": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+                    "max_sign_points": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
                   }
                 },
                 "bot_attr": {
@@ -76,6 +93,7 @@
                     "seek_feed_threshold": {"type": "number", "minimum": 0, "maximum": 100},
                     "seek_feed_cooldown": {"type": "number", "minimum": 0},
                     "quiet_hours": {"type": "string", "max_length": 64},
+                    "mute_commands": {"type": "boolean"},
                     "seek_feed_messages": {"type": "array", "max_items": 200, "items": {"type": "string", "max_length": 1000}}
                   }
                 },

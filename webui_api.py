@@ -12,10 +12,11 @@ from tomlkit.exceptions import TOMLKitError
 
 from .commands_admin import AdminCommandsMixin
 from .commands_user import FEED_RULES_TEXT, MAX_BATCH_QUANTITY
+from .config import MAX_SAFE_INTEGER
 from .config_file import FeedConfigFile
+from .group_rules import GroupRuleOverrides, quiet_hours_status
 
 PAGE_SIZE = 20
-MAX_SAFE_INTEGER = 9_007_199_254_740_991
 
 
 def _valid_id(value: str) -> bool:
@@ -85,6 +86,7 @@ class FeedWebUIMixin(AdminCommandsMixin):
             "groups": sorted(groups.values(), key=lambda group: (not group["enabled"], group["name"], group["id"])),
             "bot_admins": self.config.admin.admin_users,
             "sign_base": await self.db.resolve_sign_base_points(sign.base_points),
+            "sign_cap": sign.max_sign_points,
             "reminders": {
                 "initial": attr.initial_satiety,
                 "decay_per_hour": attr.satiety_decay_rate,
@@ -138,13 +140,40 @@ class FeedWebUIMixin(AdminCommandsMixin):
         last_reminder = await self.db.fetchone(
             "SELECT last_seek_feed_time FROM feed_groups WHERE group_id = ?", (group_id,)
         )
+        overrides = await self.db.get_group_rules(group_id)
+        sign = await self.db.get_default_sign_config()
+        defaults = {
+            **sign.model_dump(),
+            **self.db.config.bot_attr.model_dump(exclude={"seek_feed_messages"}),
+        }
+        configured = overrides.model_dump(exclude_none=True)
+        effective = defaults | configured
+        quiet_configured, quiet_now = quiet_hours_status(effective["quiet_hours"])
         return {
-            "satiety": await self.db.get_satiety(group_id, self.config, initialize=False),
+            "satiety": await self.db.get_satiety(group_id, initialize=False),
             "last_reminder": last_reminder[0] if last_reminder else 0,
+            "group_rules": {
+                "defaults": defaults,
+                "overrides": configured,
+                "effective": effective,
+                "quiet_configured": quiet_configured,
+                "quiet_now": quiet_now,
+            },
             "points": [{"id": uid.removeprefix(prefix), "name": name, "value": value} for uid, name, value in points],
             "feeds": [{"id": uid.removeprefix(prefix), "name": name, "value": value} for uid, name, value in feeds],
             "history": await self._webui_history(group_id, history_page),
         }
+
+    @API("feed_webui_save_group_rules")
+    async def webui_save_group_rules(self, group_id: str, overrides: Dict[str, Any]) -> Dict[str, str]:
+        if not _valid_id(group_id):
+            return {"error": "请输入有效的群号"}
+        try:
+            rules = GroupRuleOverrides.model_validate(overrides)
+        except ValueError as error:
+            return {"error": f"群规则有误：{error}"}
+        await self.db.save_group_rules(group_id, rules)
+        return {"message": "已保存本群投喂规则。"}
 
     @API("feed_webui_shop")
     async def webui_shop(self, group_id: str = "", page: int = 0, show_archived: bool = False) -> Dict[str, Any]:

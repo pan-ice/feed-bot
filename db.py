@@ -10,10 +10,23 @@ import sqlite3
 import threading
 import time
 
-from .config import FeedBotConfig, MAX_SIGN_BASE_POINTS
+from .config import FeedBotConfig, LEGACY_SIGN_CAP_KEY, MAX_SIGN_BASE_POINTS, SignConfig
+from .group_rules import GroupRuleOverrides, in_quiet_hours
 from .utils import DB_PATH
 
 _GROUP_ENABLED_MIGRATION_KEY = "group_enabled_authorization_v1"
+_GROUP_RULE_FIELDS = tuple(GroupRuleOverrides.model_fields)
+_GROUP_RULE_COLUMNS = ", ".join(_GROUP_RULE_FIELDS)
+_GROUP_RULE_PLACEHOLDERS = ", ".join(f":{name}" for name in _GROUP_RULE_FIELDS)
+_GROUP_RULE_UPDATES = ", ".join(f"{name} = excluded.{name}" for name in _GROUP_RULE_FIELDS)
+_SATIETY_AFTER_DECAY = """
+    CASE WHEN last_decay_time <= 0 THEN satiety ELSE MAX(0.0, satiety -
+        MAX(0.0, :now - last_decay_time) / 3600.0 * COALESCE(
+            (SELECT satiety_decay_rate FROM feed_group_rules WHERE group_id = feed_groups.group_id),
+            :default_rate
+        )
+    ) END
+"""
 
 
 class _Rollback(Exception):
@@ -299,6 +312,7 @@ class AsyncDatabase:
             )
             """
         )
+        self._init_group_rules_table()
 
         # 迁移：添加投喂数量列（批量投喂记录）
         feed_record_columns = {
@@ -342,6 +356,44 @@ class AsyncDatabase:
                 )
 
         self._migrate_group_enabled_authorization()
+
+    def _init_group_rules_table(self) -> None:
+        """迁移旧的上限字段和静默模式，保留已有群的规则。"""
+        assert self._db is not None
+        columns = {column[1]: column for column in self._db.execute("PRAGMA table_info(feed_group_rules)")}
+        legacy_fields = {}
+        if LEGACY_SIGN_CAP_KEY in columns:
+            legacy_fields["max_sign_points"] = LEGACY_SIGN_CAP_KEY
+        if "mute_commands" in columns and columns["mute_commands"][3] == 1:
+            legacy_fields["mute_commands"] = "NULLIF(mute_commands, 0)"
+        if legacy_fields:
+            self._db.execute("ALTER TABLE feed_group_rules RENAME TO feed_group_rules_legacy")
+
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS feed_group_rules (
+                group_id TEXT PRIMARY KEY,
+                base_points INTEGER,
+                consecutive_bonus INTEGER,
+                max_sign_points INTEGER,
+                initial_satiety REAL,
+                satiety_decay_rate REAL,
+                seek_feed_threshold REAL,
+                seek_feed_cooldown REAL,
+                quiet_hours TEXT,
+                mute_commands INTEGER CHECK (mute_commands IN (0, 1))
+            )
+            """
+        )
+        if legacy_fields:
+            copied_columns = ", ".join(legacy_fields.get(field, field) for field in _GROUP_RULE_FIELDS)
+            self._db.execute(
+                f"""
+                INSERT INTO feed_group_rules (group_id, {_GROUP_RULE_COLUMNS})
+                SELECT group_id, {copied_columns} FROM feed_group_rules_legacy
+                """
+            )
+            self._db.execute("DROP TABLE feed_group_rules_legacy")
 
     def _migrate_group_enabled_authorization(self) -> None:
         """一次性将旧版 enabled 占位值迁移为真实群授权状态。"""
@@ -538,6 +590,18 @@ class AsyncDatabase:
         override = await self.get_sign_points_override()
         return configured_points if override is None else override
 
+    async def get_default_sign_config(self) -> SignConfig:
+        config = self.config.sign
+        return config.model_copy(update={"base_points": await self.resolve_sign_base_points(config.base_points)})
+
+    async def get_sign_config(self, group_id: str) -> SignConfig:
+        """群签到覆盖优先于全局 QQ 指令和 TOML。"""
+        if not group_id:
+            return await self.get_default_sign_config()
+        rules = await self.get_group_rules(group_id)
+        defaults = await self.get_default_sign_config() if rules.base_points is None else self.config.sign
+        return rules.apply_sign(defaults)
+
     async def set_sign_base_points(self, points: int) -> None:
         if not 0 <= points <= MAX_SIGN_BASE_POINTS:
             raise ValueError(f"签到基础积分必须在 0-{MAX_SIGN_BASE_POINTS:,} 之间")
@@ -568,78 +632,114 @@ class AsyncDatabase:
         )
         return rowcount > 0
 
-    async def apply_satiety_decay_batch(self, decay_rate: float) -> None:
-        """批量应用所有群的饱食度衰减（基于时间差），单条 SQL 高效完成。"""
-        now = time.time()
+    async def get_group_rules(self, group_id: str) -> GroupRuleOverrides:
+        row = await self.fetchone(f"SELECT {_GROUP_RULE_COLUMNS} FROM feed_group_rules WHERE group_id = ?", (group_id,))
+        if row is None:
+            return GroupRuleOverrides()
+        values = dict(zip(_GROUP_RULE_FIELDS, row, strict=True))
+        if values["mute_commands"] is not None:
+            values["mute_commands"] = bool(values["mute_commands"])
+        return GroupRuleOverrides.model_validate(values)
 
-        def _do() -> None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
-            with self._lock:
-                self._db.execute("BEGIN")
-                self._db.execute(
-                    """
-                    UPDATE feed_groups
-                    SET satiety = MAX(0.0, satiety - (? * (? - last_decay_time) / 3600.0)),
-                        last_decay_time = ?
-                    WHERE satiety > 0 AND last_decay_time > 0
-                    """,
-                    (decay_rate, now, now),
-                )
-                # 兜底：将 last_decay_time=0 的记录初始化为当前时间，避免下次大量衰减
-                self._db.execute(
-                    "UPDATE feed_groups SET last_decay_time = ? WHERE last_decay_time = 0 AND satiety >= 0",
-                    (now,),
-                )
-                self._db.execute("COMMIT")
-
-        await asyncio.to_thread(_do)
-
-    async def get_satiety(self, group_id: str, config: FeedBotConfig, *, initialize: bool = True) -> float:
-        """读取含衰减补偿的群饱食度；可选择是否初始化未记录的群。"""
-        def _get_satiety_tx(cursor: Any) -> float:
-            now = time.time()
+    async def save_group_rules(self, group_id: str, rules: GroupRuleOverrides) -> None:
+        """替换本群覆盖值；变更衰减率前先按旧规则结算。"""
+        def _save(cursor: sqlite3.Cursor) -> None:
+            row = cursor.execute(
+                "SELECT satiety_decay_rate FROM feed_group_rules WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            default_rate = self.config.bot_attr.satiety_decay_rate
+            old_rate = row[0] if row is not None and row[0] is not None else default_rate
+            new_rate = rules.satiety_decay_rate if rules.satiety_decay_rate is not None else default_rate
+            if old_rate != new_rate:
+                self._settle_satiety(cursor, group_id=group_id)
+            if not rules.model_dump(exclude_none=True):
+                cursor.execute("DELETE FROM feed_group_rules WHERE group_id = ?", (group_id,))
+                return
             cursor.execute(
-                "SELECT satiety, last_decay_time FROM feed_groups WHERE group_id = ?",
-                (group_id,),
+                f"""
+                INSERT INTO feed_group_rules (group_id, {_GROUP_RULE_COLUMNS})
+                VALUES (:group_id, {_GROUP_RULE_PLACEHOLDERS})
+                ON CONFLICT(group_id) DO UPDATE SET {_GROUP_RULE_UPDATES}
+                """,
+                {"group_id": group_id, **rules.model_dump()},
             )
-            row = cursor.fetchone()
-            if row is None:
-                # 群未初始化饱食度，自动创建记录并写入初始值
-                initial = config.bot_attr.initial_satiety
-                if not initialize:
-                    return initial
-                cursor.execute(
-                    """
-                    INSERT INTO feed_groups (group_id, enabled, satiety, last_seek_feed_time, last_decay_time, created_at)
-                    VALUES (?, 0, ?, 0, ?, ?)
-                    """,
-                    (group_id, initial, now, now),
-                )
-                return initial
 
-            satiety, last_decay_time = row[0], row[1]
-            if satiety < 0:
-                # 群记录可能仅用于保存管理员，此时在同一事务内初始化饱食度，避免覆盖并发设置
-                initial = config.bot_attr.initial_satiety
-                if not initialize:
-                    return initial
-                cursor.execute(
-                    "UPDATE feed_groups SET satiety = ?, last_decay_time = ? WHERE group_id = ?",
-                    (initial, now, group_id),
-                )
-                return initial
+        await self.run_in_transaction(_save)
 
-            # 补偿衰减（仅计算，不写回；写回由衰减循环统一负责）
-            if last_decay_time > 0:
-                hours_elapsed = (now - last_decay_time) / 3600.0
-                satiety = max(
-                    0.0,
-                    satiety - hours_elapsed * config.bot_attr.satiety_decay_rate,
-                )
-            return satiety
+    async def are_group_commands_muted(self, group_id: str) -> bool:
+        row = await self.fetchone(
+            "SELECT mute_commands, quiet_hours FROM feed_group_rules WHERE group_id = ?", (group_id,)
+        )
+        mute_override, quiet_override = row if row is not None else (None, None)
+        defaults = self.config.bot_attr
+        mute_commands = defaults.mute_commands if mute_override is None else bool(mute_override)
+        period = defaults.quiet_hours if quiet_override is None else quiet_override
+        return mute_commands and in_quiet_hours(period)
 
-        return await self.run_in_transaction(_get_satiety_tx)
+    def _settle_satiety(self, cursor: sqlite3.Cursor, *, group_id: str | None = None) -> None:
+        params: Dict[str, Any] = {"now": time.time(), "default_rate": self.config.bot_attr.satiety_decay_rate}
+        where = "satiety >= 0 AND last_decay_time < :now"
+        if group_id is not None:
+            where += " AND group_id = :group_id"
+            params["group_id"] = group_id
+        cursor.execute(
+            f"UPDATE feed_groups SET satiety = {_SATIETY_AFTER_DECAY}, last_decay_time = :now WHERE {where}",
+            params,
+        )
+
+    async def apply_satiety_decay_batch(self) -> None:
+        """按各群当前的衰减率批量结算饱食度。"""
+        await self.run_in_transaction(self._settle_satiety)
+
+    async def reload_config(self, config: FeedBotConfig) -> None:
+        """热更新全局默认衰减率前，先结算各群已过去的时间。"""
+        def _reload() -> None:
+            with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
+                if self.config.bot_attr.satiety_decay_rate != config.bot_attr.satiety_decay_rate:
+                    self._settle_satiety(self._db.cursor())
+                self.config = config
+
+        await asyncio.to_thread(_reload)
+
+    def get_satiety_in_transaction(
+        self, cursor: sqlite3.Cursor, group_id: str, now: float, *, initialize: bool = False
+    ) -> float:
+        """在调用者的事务中读取含衰减的饱食度，已有值不写回。"""
+        attr = self.config.bot_attr
+        row = cursor.execute(
+            f"SELECT {_SATIETY_AFTER_DECAY} FROM feed_groups WHERE group_id = :group_id AND satiety >= 0",
+            {"group_id": group_id, "now": now, "default_rate": attr.satiety_decay_rate},
+        ).fetchone()
+        if row is not None:
+            return row[0]
+
+        initial_override = cursor.execute(
+            "SELECT initial_satiety FROM feed_group_rules WHERE group_id = ?", (group_id,)
+        ).fetchone()
+        if initial_override is None or initial_override[0] is None:
+            initial = attr.initial_satiety
+        else:
+            initial = initial_override[0]
+        if initialize:
+            cursor.execute(
+                """
+                INSERT INTO feed_groups (group_id, enabled, satiety, last_decay_time, created_at)
+                VALUES (?, 0, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    satiety = excluded.satiety, last_decay_time = excluded.last_decay_time
+                """,
+                (group_id, initial, now, now),
+            )
+        return initial
+
+    async def get_satiety(self, group_id: str, *, initialize: bool = True) -> float:
+        """读取群饱食度，可选择是否初始化尚未记录饱食度的群。"""
+        def _get_satiety(cursor: sqlite3.Cursor) -> float:
+            return self.get_satiety_in_transaction(cursor, group_id, time.time(), initialize=initialize)
+
+        return await self.run_in_transaction(_get_satiety)
 
     async def set_satiety(self, value: float, group_id: str) -> None:
         """设置群饱食度（钳位到 0-100）。"""
@@ -780,7 +880,13 @@ class AsyncDatabase:
 
     async def list_groups(self) -> List[Tuple[str, bool, List[str]]]:
         rows = await self.execute(
-            "SELECT group_id, enabled, group_admin_users FROM feed_groups WHERE group_id != '' ORDER BY group_id"
+            """
+            SELECT group_id, enabled, group_admin_users FROM feed_groups WHERE group_id != ''
+            UNION ALL
+            SELECT group_id, 0, '' FROM feed_group_rules
+            WHERE NOT EXISTS (SELECT 1 FROM feed_groups WHERE feed_groups.group_id = feed_group_rules.group_id)
+            ORDER BY group_id
+            """
         )
         return [(group_id, bool(enabled), self._parse_admin_str(admins)) for group_id, enabled, admins in rows]
 

@@ -79,7 +79,7 @@
     </nav>
 
     <section id="tab-overview" class="stack" aria-label="群总览">
-      <p class="maibot-card muted" id="overview-empty">选择一个群查看饱食度、求投喂状态、排行榜与记录。</p>
+      <p class="maibot-card muted" id="overview-empty">选择一个群查看饱食度、设置本群投喂规则或查看排行榜与记录。</p>
       <div class="stack" id="overview-content" hidden>
         <div class="grid">
           <section class="maibot-card compact">
@@ -94,9 +94,59 @@
           <section class="maibot-card compact">
             <h2>定时求投喂</h2>
             <div id="reminders" class="compact"></div>
-            <p class="muted">按插件现有配置运行；查看网页不会发送群消息。</p>
           </section>
         </div>
+        <section class="maibot-card stack" aria-labelledby="group-rules-heading">
+          <div class="compact">
+            <h2 id="group-rules-heading">本群投喂规则</h2>
+            <p class="muted">只修改当前群。数字留空即跟随全局配置；填 0 是明确设置，不会继承。</p>
+          </div>
+          <form class="stack" id="group-rules-form">
+            <div class="compact">
+              <h3>签到积分</h3>
+              <div class="fields">
+                <label>基础积分 <input class="maibot-input" name="base_points" type="number" min="0" max="1000000" step="1"></label>
+                <label>连续签到每日递增 <input class="maibot-input" name="consecutive_bonus" type="number" min="0" max="9007199254740991" step="1"></label>
+                <label>单次签到积分上限 <input class="maibot-input" name="max_sign_points" type="number" min="0" max="9007199254740991" step="1"></label>
+              </div>
+              <p class="muted">上限包含基础积分与连签奖励，不限制积分余额。填 0 时仍记录签到，但不发积分。</p>
+            </div>
+            <div class="compact">
+              <h3>饱食度与求投喂</h3>
+              <div class="fields">
+                <label>初始饱食度 <input class="maibot-input" name="initial_satiety" type="number" min="0" max="100" step="any"></label>
+                <label>每小时衰减量 <input class="maibot-input" name="satiety_decay_rate" type="number" min="0" step="any"></label>
+                <label>求投喂阈值 <input class="maibot-input" name="seek_feed_threshold" type="number" min="0" max="100" step="any"></label>
+                <label>求投喂冷却（秒） <input class="maibot-input" name="seek_feed_cooldown" type="number" min="0" step="any"></label>
+              </div>
+            </div>
+            <div class="compact">
+              <h3>安静与静默</h3>
+              <div class="fields">
+                <label>安静时段
+                  <select class="maibot-select" name="quiet_mode">
+                    <option value="inherit">跟随全局</option>
+                    <option value="custom">自定义</option>
+                    <option value="off">无安静时段</option>
+                  </select>
+                </label>
+                <label id="group-quiet-period" hidden>起止时间（24 小时制）
+                  <input class="maibot-input" name="quiet_hours" maxlength="64" placeholder="23:00-08:00" disabled>
+                </label>
+                <label>安静时段内的投喂指令
+                  <select class="maibot-select" name="mute_mode">
+                    <option value="inherit">跟随全局</option>
+                    <option value="on">静默（不回复、不执行）</option>
+                    <option value="off">照常响应</option>
+                  </select>
+                </label>
+              </div>
+              <p class="muted">按宿主时间，可跨午夜；起止相同视为无安静时段。安静时段始终暂停主动求投喂；指令静默也适用于群内管理员指令，不影响私聊、WebUI 和饱食度衰减。</p>
+              <p id="group-mute-status" class="muted"></p>
+            </div>
+            <div><button class="maibot-button maibot-button-primary" type="submit">保存本群规则</button></div>
+          </form>
+        </section>
         <div class="grid">
           <section class="maibot-card compact"><h2>积分排行</h2><div id="points-rank"></div></section>
           <section class="maibot-card compact"><h2>投喂排行</h2><div id="feed-rank"></div></section>
@@ -110,13 +160,13 @@
         <div class="top">
           <h2 id="shop-title">全局商店</h2>
           <div class="row">
-            <select class="maibot-select" aria-label="商店范围" id="shop-scope">
-              <option value="global">全局商品</option><option value="group">当前群商品</option>
+            <select class="maibot-select" aria-label="选择商店" id="shop-scope">
+              <option value="">全局商店</option>
             </select>
             <label class="row"><input id="shop-archived" type="checkbox"> 显示已下架</label>
           </div>
         </div>
-        <p class="muted">群聊购买时同名商品优先使用群内道具；下架不清除已购买的库存。</p>
+        <p class="muted">这里只管理所选商店的商品。群聊中也能购买全局商品，同名时优先购买群内商品；下架不清除已购买的库存。</p>
         <div id="shop-items"></div>
       </section>
       <details class="maibot-card" id="item-details">
@@ -181,7 +231,7 @@
         <section class="maibot-card stack">
           <h2>全局签到规则</h2>
           <p class="muted" id="sign-summary"></p>
-          <p class="note muted">基础积分与连续签到奖励可在「基础配置」中编辑，保存时同步写入配置文件。</p>
+          <p class="note muted">在「基础配置」修改全局设置并写入配置文件；单个群可在「群总览」单独覆盖。</p>
           <div><button class="maibot-button" type="button" id="open-basic">打开基础配置</button></div>
         </section>
       </div>
@@ -215,9 +265,7 @@
       <form class="stack" id="basic-form" novalidate hidden>
         <div class="grid">
           <section class="maibot-card stack">
-            <h2>插件与管理员</h2>
-            <label class="row"><input type="checkbox" data-setting="plugin.enabled"> 启用投喂插件</label>
-            <p class="muted">停用后该页面会下线，可在 MaiBot 插件管理重新启用。</p>
+            <h2>机器人管理员</h2>
             <label>机器人管理员 QQ 号
               <textarea class="maibot-input" id="basic-admins" rows="3" spellcheck="false"></textarea>
             </label>
@@ -229,9 +277,9 @@
             <div class="fields">
               <label>默认基础积分 <input class="maibot-input" type="number" min="0" max="1000000" step="1" data-setting="sign.base_points" required></label>
               <label>连续签到每日递增 <input class="maibot-input" type="number" min="0" max="9007199254740991" step="1" data-setting="sign.consecutive_bonus" required></label>
-              <label>连续签到奖励上限 <input class="maibot-input" type="number" min="0" max="9007199254740991" step="1" data-setting="sign.max_consecutive_bonus" required></label>
+              <label>单次签到积分上限 <input class="maibot-input" type="number" min="0" max="9007199254740991" step="1" data-setting="sign.max_sign_points" required></label>
             </div>
-            <p class="muted">每次签到获得基础积分，再加上达到上限前的连续签到奖励。</p>
+            <p class="muted">基础积分与连签奖励相加后再应用上限。上限为 0 时，仍记录签到但不发积分。</p>
             <div class="note compact" id="basic-override" hidden>
               <p id="basic-override-message"></p>
               <label class="row"><input type="checkbox" id="apply-sign-default"> 取消覆写，改用上面的默认基础积分</label>
@@ -245,9 +293,11 @@
             <label>每小时衰减量 <input class="maibot-input" type="number" min="0" step="any" data-setting="bot_attr.satiety_decay_rate" required></label>
             <label>求投喂阈值 <input class="maibot-input" type="number" min="0" max="100" step="any" data-setting="bot_attr.seek_feed_threshold" required></label>
             <label>求投喂冷却时间（秒） <input class="maibot-input" type="number" min="0" step="any" data-setting="bot_attr.seek_feed_cooldown" required></label>
-            <label>求投喂安静时段 <input class="maibot-input" maxlength="64" placeholder="23:00-08:00" data-setting="bot_attr.quiet_hours"></label>
+            <label>全局安静时段 <input class="maibot-input" maxlength="64" placeholder="23:00-08:00" data-setting="bot_attr.quiet_hours"></label>
           </div>
+          <label class="row"><input type="checkbox" data-setting="bot_attr.mute_commands"> 全局指令静默（安静时段不响应投喂指令）</label>
           <p class="muted">初始值不改动已有群的饱食度。安静时段使用宿主时间，可跨午夜，留空不限。</p>
+          <p class="muted">开启后，跟随全局的群在各自的安静时段内不回复、不执行投喂指令（含管理员指令）。可在「群总览」单独覆盖，不影响私聊。</p>
           <div class="compact">
             <h3>求投喂文案</h3>
             <div class="compact" id="basic-messages" aria-label="求投喂文案列表"></div>
@@ -282,7 +332,7 @@
   const byId = (id) => document.getElementById(id);
   const workspace = byId('workspace');
   const state = {
-    info: null, refreshInfo: false, basic: null, tab: 'overview', group: '', member: '', busy: false,
+    info: null, refreshInfo: false, basic: null, tab: 'overview', group: '', globalShop: false, member: '', busy: false,
     pages: { groupHistory: 0, shop: 0, bag: 0, memberHistory: 0 },
   };
   const numberFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 });
@@ -295,7 +345,7 @@
   const formText = (form, name) => form.elements.namedItem(name).value.trim();
   const formNumber = (form, name) => form.elements.namedItem(name).valueAsNumber;
   const currentGroup = () => state.info.groups.find((group) => group.id === state.group);
-  const shopGroup = () => byId('shop-scope').value === 'group' ? state.group : '';
+  const shopGroup = () => state.globalShop ? '' : state.group;
   const groupLabel = (group) => group.name ? `${group.name}（${group.id}）` : `群 ${group.id}`;
 
   function element(tag, text, className) {
@@ -411,7 +461,7 @@
 
   function showTab(tab) {
     state.tab = tab;
-    byId('scope-card').hidden = tab === 'basic';
+    byId('scope-card').hidden = tab === 'shop' || tab === 'basic';
     for (const control of document.querySelectorAll('[data-tab]')) {
       const active = control.dataset.tab === tab;
       control.setAttribute('aria-pressed', String(active));
@@ -419,11 +469,24 @@
     }
   }
 
+  function setCurrentGroup(groupId) {
+    if (state.group === groupId) return;
+    state.group = groupId;
+    state.pages.groupHistory = state.pages.bag = state.pages.memberHistory = 0;
+    byId('points-form').reset();
+  }
+
+  function resetShop() {
+    state.pages.shop = 0;
+    byId('item-form').reset();
+    byId('item-details').open = false;
+  }
+
   function showScope() {
     const group = currentGroup();
+    byId('group').value = state.group;
     byId('scope-state').textContent = group ? (group.enabled ? '已授权，可投喂' : '未授权，群指令未启用') : '私聊 / 通用设置';
-    byId('shop-scope').options[1].disabled = !group;
-    if (!group) byId('shop-scope').value = 'global';
+    byId('shop-scope').value = shopGroup();
     byId('auth-group').value = state.group;
     byId('command-operation').options[2].disabled = !group;
     if (!group && byId('command-operation').value === '投喂') byId('command-operation').value = '签到';
@@ -433,16 +496,23 @@
   async function refresh() {
     if (state.tab === 'basic') return loadBasicSettings();
     const firstLoad = !state.info;
+    const previousShop = shopGroup();
     const info = await query('info');
     state.info = info;
     state.refreshInfo = false;
-    if (firstLoad) state.group = info.groups[0]?.id ?? '';
-    if (state.group && !currentGroup()) state.group = '';
+    if (firstLoad) setCurrentGroup(info.groups[0]?.id ?? '');
+    else if (state.group && !currentGroup()) setCurrentGroup('');
+    if (previousShop !== shopGroup()) resetShop();
     const select = byId('group');
+    const shops = byId('shop-scope');
     select.replaceChildren(new Option('私聊记录 / 不选群', ''));
-    for (const group of info.groups) select.add(new Option(groupLabel(group), group.id));
-    select.value = state.group;
-    byId('sign-summary').textContent = `当前生效的签到基础积分：${number(info.sign_base)}。`;
+    shops.replaceChildren(new Option('全局商店', ''));
+    for (const group of info.groups) {
+      const label = groupLabel(group);
+      select.add(new Option(label, group.id));
+      shops.add(new Option(group.enabled ? label : `${label} · 未授权`, group.id));
+    }
+    byId('sign-summary').textContent = `全局基础积分：${number(info.sign_base)} · 单次签到积分上限：${number(info.sign_cap)}。`;
     byId('rules').textContent = info.rules;
     byId('command-form').elements.namedItem('quantity').max = info.max_quantity;
     byId('bot-admins').textContent = `Bot 管理员：${info.bot_admins.join('、') || '未配置'}`;
@@ -469,22 +539,75 @@
     ]), '暂无排行。');
   }
 
+  function updateQuietPeriod(form) {
+    const custom = formText(form, 'quiet_mode') === 'custom';
+    const input = form.elements.namedItem('quiet_hours');
+    input.disabled = !custom;
+    input.required = custom;
+    byId('group-quiet-period').hidden = !custom;
+  }
+
+  function showGroupRules(groupId, { defaults, overrides, effective, quiet_configured: quietConfigured, quiet_now: quietNow }) {
+    const form = byId('group-rules-form');
+    form.dataset.groupId = groupId;
+    for (const input of form.querySelectorAll('input[type=number]')) {
+      input.value = overrides[input.name] ?? '';
+      input.placeholder = `全局 ${number(defaults[input.name])}`;
+    }
+    const mode = form.elements.namedItem('quiet_mode');
+    mode.options[0].text = `跟随全局（${defaults.quiet_hours || '无安静时段'}）`;
+    mode.value = overrides.quiet_hours === undefined ? 'inherit' : overrides.quiet_hours ? 'custom' : 'off';
+    form.elements.namedItem('quiet_hours').value = overrides.quiet_hours ?? '';
+    const muteMode = form.elements.namedItem('mute_mode');
+    muteMode.options[0].text = `跟随全局（${defaults.mute_commands ? '静默' : '照常响应'}）`;
+    muteMode.value = overrides.mute_commands === undefined ? 'inherit' : overrides.mute_commands ? 'on' : 'off';
+    updateQuietPeriod(form);
+
+    let status = '指令静默已关闭。';
+    if (effective.mute_commands) {
+      if (!quietConfigured) status = '指令静默已开启，设置有效的安静时段后才会生效。';
+      else status = quietNow ? '本群指令正在静默。' : '指令静默已开启，进入安静时段后生效。';
+    }
+    byId('group-mute-status').textContent = status;
+  }
+
+  function saveGroupRules(form) {
+    const overrides = {};
+    const muteMode = formText(form, 'mute_mode');
+    if (muteMode !== 'inherit') overrides.mute_commands = muteMode === 'on';
+    for (const input of form.querySelectorAll('input[type=number]')) {
+      if (input.value !== '') overrides[input.name] = input.valueAsNumber;
+    }
+    const quietMode = formText(form, 'quiet_mode');
+    if (quietMode === 'custom') overrides.quiet_hours = formText(form, 'quiet_hours');
+    if (quietMode === 'off') overrides.quiet_hours = '';
+    return save('save_group_rules', { group_id: form.dataset.groupId, overrides });
+  }
+
   async function loadOverview() {
     byId('overview-empty').hidden = Boolean(state.group);
     byId('overview-content').hidden = true;
     if (!state.group) return;
     const result = await query('group', { group_id: state.group, history_page: state.pages.groupHistory });
-    const reminders = state.info.reminders;
+    const rules = result.group_rules.effective;
+    const { llm, model } = state.info.reminders;
+    const quietPeriod = result.group_rules.quiet_configured ? rules.quiet_hours : '无';
+    let reminderStatus;
+    if (!currentGroup().enabled) reminderStatus = '当前群未授权，不发送求投喂';
+    else if (rules.seek_feed_threshold === 0) reminderStatus = '主动求投喂已关闭（阈值为 0）';
+    else if (result.group_rules.quiet_now) reminderStatus = '当前处于安静时段，不发送求投喂';
+    else reminderStatus = `低于 ${number(rules.seek_feed_threshold)} 时检查求投喂`;
     const display = Math.round(result.satiety * 10) / 10;
     byId('satiety-value').textContent = `${number(display)} / 100`;
     byId('satiety-meter').value = result.satiety;
     byId('satiety-form').elements.namedItem('value').value = display;
     byId('reminders').replaceChildren(
-      element('p', currentGroup().enabled ? `低于 ${number(reminders.threshold)} 时检查求投喂` : '当前群未授权，不发送求投喂'),
-      element('p', `初始 ${number(reminders.initial)} · 每小时衰减 ${number(reminders.decay_per_hour)}`, 'muted'),
-      element('p', `冷却 ${number(reminders.cooldown_seconds / 60)} 分钟 · 安静时段 ${reminders.quiet_hours || '未设置'}（宿主时区）`, 'muted'),
-      element('p', `最近一次求投喂：${time(result.last_reminder)} · LLM ${reminders.llm ? `已启用（${reminders.model}）` : '未启用'}`, 'muted'),
+      element('p', reminderStatus),
+      element('p', `初始 ${number(rules.initial_satiety)} · 每小时衰减 ${number(rules.satiety_decay_rate)}`, 'muted'),
+      element('p', `冷却 ${number(rules.seek_feed_cooldown / 60)} 分钟 · 安静时段 ${quietPeriod}（宿主时区）`, 'muted'),
+      element('p', `最近一次求投喂：${time(result.last_reminder)} · LLM ${llm ? `已启用（${model}）` : '未启用'}`, 'muted'),
     );
+    showGroupRules(state.group, result.group_rules);
     showRanking('points-rank', result.points, '积分');
     showRanking('feed-rank', result.feeds, '投喂次数');
     showHistory('group-history', result.history, 'groupHistory', true);
@@ -601,7 +724,7 @@
   }
 
   function readBasicForm() {
-    const values = { plugin: {}, admin: {}, sign: {}, bot_attr: {}, llm: {}, filter: {} };
+    const values = { admin: {}, sign: {}, bot_attr: {}, llm: {}, filter: {} };
     for (const input of byId('basic-form').querySelectorAll('[data-setting]')) {
       const [section, key] = input.dataset.setting.split('.');
       values[section][key] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
@@ -661,8 +784,7 @@
     }
     save('save_settings', { revision: state.basic.revision, settings, apply_sign_default: applySignDefault }, async () => {
       state.refreshInfo = true;
-      if (settings.plugin?.enabled === false) byId('basic-form').hidden = true;
-      else await loadBasicSettings();
+      await loadBasicSettings();
     });
   }
 
@@ -728,16 +850,18 @@
   }
   byId('refresh').addEventListener('click', () => run(refresh));
   byId('group').addEventListener('change', (event) => {
-    state.group = event.currentTarget.value;
-    state.pages.groupHistory = state.pages.shop = state.pages.bag = state.pages.memberHistory = 0;
-    byId('points-form').reset();
-    byId('item-form').reset();
+    setCurrentGroup(event.currentTarget.value);
+    state.globalShop = false;
+    resetShop();
     showScope();
     run(loadTab);
   });
   byId('shop-scope').addEventListener('change', () => {
-    state.pages.shop = 0;
-    byId('item-form').reset();
+    const groupId = byId('shop-scope').value;
+    state.globalShop = !groupId;
+    if (groupId) setCurrentGroup(groupId);
+    resetShop();
+    showScope();
     run(loadTab);
   });
   byId('shop-archived').addEventListener('change', () => {
@@ -750,16 +874,15 @@
   });
   onForm('member-search', (form) => selectMember(formText(form, 'user_id')));
   onForm('satiety-form', (form) => save('satiety', { group_id: state.group, value: formNumber(form, 'value') }));
+  const groupRulesForm = byId('group-rules-form');
+  groupRulesForm.elements.namedItem('quiet_mode').addEventListener('change', () => updateQuietPeriod(groupRulesForm));
+  onForm('group-rules-form', saveGroupRules);
   onForm('points-form', (form) => save('points', { user_id: state.member, group_id: state.group, amount: formNumber(form, 'amount') }, loadTab, () => form.reset()));
   byId('reset-sign').addEventListener('click', () => save('reset_sign', { user_id: state.member, group_id: state.group }));
   onForm('item-form', (form) => save('add_item', {
     name: formText(form, 'name'), price: formNumber(form, 'price'), bonus: formNumber(form, 'bonus'),
     group_id: shopGroup(), emoji: formText(form, 'emoji'), description: formText(form, 'description'),
-  }, loadTab, () => {
-    state.pages.shop = 0;
-    form.reset();
-    byId('item-details').open = false;
-  }));
+  }, loadTab, resetShop));
   byId('open-basic').addEventListener('click', () => {
     showTab('basic');
     run(loadTab);

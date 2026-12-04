@@ -98,7 +98,7 @@ class FeedBotPlugin(
         if scope != "self":
             return
 
-        self.db.config = self.config
+        await self.db.reload_config(self.config)
         # 配置只初始化新增群，不能覆盖数据库中的运行时授权
         await self.db.initialize_group_admins_from_config(self.config)
         self._enabled_groups = await self.db.get_enabled_group_ids()

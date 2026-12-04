@@ -9,8 +9,7 @@ import math
 import re
 import time
 
-from maibot_sdk import Command
-
+from .command_gate import FeedCommand
 from .config import FeedBotConfig
 from .db import AsyncDatabase, _Rollback
 from .utils import extract_nickname
@@ -81,7 +80,7 @@ class UserCommandsMixin:
 
     # ---- 签到命令 ----
 
-    @Command("sign_in", description="每日签到获取积分", pattern=r"^/签到$")
+    @FeedCommand("sign_in", description="每日签到获取积分", pattern=r"^/签到$")
     async def handle_sign_in(
         self,
         stream_id: str = "",
@@ -103,8 +102,8 @@ class UserCommandsMixin:
 
         uid = self.db.user_key(user_id, group_id)
 
-        # 签到基础积分：优先使用管理员通过 /投喂管理 签到积分 设置的值
-        sign_base = await self.db.resolve_sign_base_points(self.config.sign.base_points)
+        # 群签到规则优先于管理员指令设置的全局覆盖和 TOML 默认值
+        sign = await self.db.get_sign_config(group_id)
 
         # 在事务中原子完成：读取签到状态 + 判断 + 更新，防止 TOCTOU
         def _sign_tx(cursor: Any) -> tuple[bool, int, int, int, int] | None:
@@ -133,11 +132,7 @@ class UserCommandsMixin:
 
             total_days += 1
 
-            base = sign_base
-            bonus = min(
-                (consecutive_days - 1) * self.config.sign.consecutive_bonus,
-                self.config.sign.max_consecutive_bonus,
-            )
+            base, bonus = sign.reward(consecutive_days)
             earned = base + bonus
 
             cursor.execute(
@@ -160,25 +155,22 @@ class UserCommandsMixin:
             await self.ctx.send.text("你今天已经签到过了～明天再来吧！", stream_id)
             return True, "已签到", True
 
-        base = sign_base
+        base = earned - bonus
         lines = [
             "✅ 签到成功！",
             f"💰 获得积分：{earned}（基础{base} + 连续奖励{bonus}）",
             f"📅 连续签到：{consecutive_days}天  累计签到：{total_days}天",
         ]
         if consecutive_days > 1:
-            next_bonus = min(
-                consecutive_days * self.config.sign.consecutive_bonus,
-                self.config.sign.max_consecutive_bonus,
-            )
-            lines.append(f"🔥 明天签到可获得额外奖励：{next_bonus}积分")
+            next_base, next_bonus = sign.reward(consecutive_days + 1)
+            lines.append(f"🔥 明天继续签到预计获得 {next_base + next_bonus} 积分（含连续奖励 {next_bonus}）")
 
         await self.ctx.send.text("\n".join(lines), stream_id)
         return True, f"签到获得{earned}积分", True
 
     # ---- 积分命令 ----
 
-    @Command("check_points", description="查看积分余额", pattern=r"^/积分$")
+    @FeedCommand("check_points", description="查看积分余额", pattern=r"^/积分$")
     async def handle_check_points(
         self,
         stream_id: str = "",
@@ -218,7 +210,7 @@ class UserCommandsMixin:
         await self.ctx.send.text(msg, stream_id)
         return True, "查询积分", True
 
-    @Command("points_ranking", description="查看本群积分排行", pattern=r"^/积分排行$")
+    @FeedCommand("points_ranking", description="查看本群积分排行", pattern=r"^/积分排行$")
     async def handle_points_ranking(
         self,
         stream_id: str = "",
@@ -261,7 +253,7 @@ class UserCommandsMixin:
 
     # ---- 商店命令 ----
 
-    @Command("shop", description="查看商店道具", pattern=r"^/商店$")
+    @FeedCommand("shop", description="查看商店道具", pattern=r"^/商店$")
     async def handle_shop(
         self,
         stream_id: str = "",
@@ -342,7 +334,7 @@ class UserCommandsMixin:
         await self.ctx.send.text("\n".join(lines), stream_id)
         return True, "查看商店", True
 
-    @Command("buy_item", description="购买道具", pattern=r"^/购买\s+(?P<item_request>.+)$")
+    @FeedCommand("buy_item", description="购买道具", pattern=r"^/购买\s+(?P<item_request>.+)$")
     async def handle_buy(
         self,
         stream_id: str = "",
@@ -434,7 +426,7 @@ class UserCommandsMixin:
 
     # ---- 背包命令 ----
 
-    @Command("inventory", description="查看背包", pattern=r"^/背包$")
+    @FeedCommand("inventory", description="查看背包", pattern=r"^/背包$")
     async def handle_inventory(
         self,
         stream_id: str = "",
@@ -478,7 +470,7 @@ class UserCommandsMixin:
 
     # ---- 投喂命令 ----
 
-    @Command("feed_bot", description="投喂Bot", pattern=r"^/投喂\s+(?P<item_request>.+)$")
+    @FeedCommand("feed_bot", description="投喂Bot", pattern=r"^/投喂\s+(?P<item_request>.+)$")
     async def handle_feed(
         self,
         stream_id: str = "",
@@ -550,24 +542,7 @@ class UserCommandsMixin:
                 )
 
             # 2. 获取当前饱食度（含衰减补偿）
-            cursor.execute(
-                "SELECT satiety, last_decay_time FROM feed_groups WHERE group_id = ?",
-                (group_id,),
-            )
-            fg_row = cursor.fetchone()
-            if fg_row:
-                current_satiety, last_decay_time = fg_row[0], fg_row[1]
-                if current_satiety < 0:
-                    current_satiety = self.config.bot_attr.initial_satiety
-                if last_decay_time > 0:
-                    hours_elapsed = (now_ts - last_decay_time) / 3600.0
-                    current_satiety = max(
-                        0.0,
-                        current_satiety
-                        - hours_elapsed * self.config.bot_attr.satiety_decay_rate,
-                    )
-            else:
-                current_satiety = self.config.bot_attr.initial_satiety
+            current_satiety = self.db.get_satiety_in_transaction(cursor, group_id, now_ts)
 
             # 3. 正饱食度道具只消耗当前还能吃下的数量
             if satiety_bonus > 0:
@@ -711,7 +686,7 @@ class UserCommandsMixin:
         )
         return True, f"投喂{name} x{consumed_quantity}", True
 
-    @Command("feed_history", description="查看投喂记录", pattern=r"^/投喂记录$")
+    @FeedCommand("feed_history", description="查看投喂记录", pattern=r"^/投喂记录$")
     async def handle_feed_history(
         self,
         stream_id: str = "",
@@ -754,7 +729,7 @@ class UserCommandsMixin:
         await self.ctx.send.text("\n".join(lines), stream_id)
         return True, "投喂记录", True
 
-    @Command("satiety_status", description="查看当前饱食度", pattern=r"^/饱食度$")
+    @FeedCommand("satiety_status", description="查看当前饱食度", pattern=r"^/饱食度$")
     async def handle_satiety_status(
         self,
         stream_id: str = "",
@@ -773,7 +748,7 @@ class UserCommandsMixin:
         if not self._check_group_enabled(group_id):
             return False, "群未授权", True
 
-        satiety = await self.db.get_satiety(group_id, self.config)
+        satiety = await self.db.get_satiety(group_id)
 
         if satiety >= 80:
             desc = "饱饱的～好满足"
@@ -788,7 +763,7 @@ class UserCommandsMixin:
         await self.ctx.send.text(msg, stream_id)
         return True, "饱食度", True
 
-    @Command("feed_ranking", description="查看本群投喂排行", pattern=r"^/投喂排行$")
+    @FeedCommand("feed_ranking", description="查看本群投喂排行", pattern=r"^/投喂排行$")
     async def handle_feed_ranking(
         self,
         stream_id: str = "",
@@ -831,7 +806,7 @@ class UserCommandsMixin:
 
     # ---- 规则命令 ----
 
-    @Command("feed_rules", description="查看普通用户可用指令", pattern=r"^/投喂规则$")
+    @FeedCommand("feed_rules", description="查看普通用户可用指令", pattern=r"^/投喂规则$")
     async def handle_feed_rules(
         self,
         stream_id: str = "",

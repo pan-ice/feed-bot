@@ -6,8 +6,7 @@ from typing import Any
 
 import re
 
-from maibot_sdk import Command
-
+from .command_gate import FeedCommand
 from .config import FeedBotConfig
 from .db import AsyncDatabase
 from .utils import is_likely_emoji
@@ -80,7 +79,7 @@ class AdminCommandsMixin:
 
     # ---- Bot管理员命令 ----
 
-    @Command(
+    @FeedCommand(
         "admin_global_add_item",
         description="上架全局道具（Bot管理员）",
         pattern=r"^/投喂管理\s+全局上架\s+(?P<name>\S+)\s+(?P<price>\d+)(?:\s+(?P<rest>.+))?$",
@@ -132,7 +131,7 @@ class AdminCommandsMixin:
         )
         return True, f"上架全局道具{name}", True
 
-    @Command(
+    @FeedCommand(
         "admin_global_remove_item",
         description="下架全局道具（Bot管理员）",
         pattern=r"^/投喂管理\s+全局下架\s+(?P<item_name>.+)$",
@@ -167,7 +166,7 @@ class AdminCommandsMixin:
         await self.ctx.send.text(f"✅ 全局道具「{item_name}」已下架", stream_id)
         return True, f"下架全局道具{item_name}", True
 
-    @Command(
+    @FeedCommand(
         "admin_modify_satiety",
         description="修改道具饱食度（管理员）",
         pattern=r"^/投喂管理\s+修改饱食度\s+(?P<scope>全局|群)\s+(?P<item_name>.+?)\s+(?P<satiety>-?\d+(?:\.\d+)?)$",
@@ -219,7 +218,7 @@ class AdminCommandsMixin:
         await self.ctx.send.text(f"✅ {scope_label}道具「{item_name}」饱食度已修改为{satiety_bonus:+}", stream_id)
         return True, f"修改道具饱食度{item_name}", True
 
-    @Command(
+    @FeedCommand(
         "admin_points",
         description="调整用户积分（管理员）",
         pattern=r"^/投喂管理\s+积分\s+(?P<target_user>\S+)\s+(?P<amount>-?\d+)(?:\s+(?P<target_group>\S+))?$",
@@ -271,7 +270,7 @@ class AdminCommandsMixin:
         )
         return True, f"调整积分{amount}", True
 
-    @Command(
+    @FeedCommand(
         "admin_attr",
         description="设置Bot属性（管理员）",
         pattern=r"^/投喂管理\s+属性\s+(?P<attr_key>\S+)\s+(?P<attr_value>\d+\.?\d*)(?:\s+(?P<target_group>\S+))?$",
@@ -331,7 +330,7 @@ class AdminCommandsMixin:
         )
         return True, f"设置属性{attr_key}", True
 
-    @Command(
+    @FeedCommand(
         "admin_reset_sign",
         description="重置用户签到（管理员）",
         pattern=r"^/投喂管理\s+重置签到\s+(?P<target_user>\S+)(?:\s+(?P<target_group>\S+))?$",
@@ -373,7 +372,7 @@ class AdminCommandsMixin:
         await self.ctx.send.text(f"✅ 已重置 {target_user} 的签到记录", stream_id)
         return True, f"重置签到{target_user}", True
 
-    @Command(
+    @FeedCommand(
         "admin_set_sign_points",
         description="设置全局签到基础积分（Bot管理员）",
         pattern=SET_SIGN_POINTS_COMMAND_PATTERN,
@@ -418,7 +417,7 @@ class AdminCommandsMixin:
         await self.ctx.send.text(f"✅ 签到基础积分已设置为 {value}", stream_id)
         return True, f"设置签到积分{value}", True
 
-    @Command(
+    @FeedCommand(
         "admin_grant",
         description="授权群管理员（管理员）",
         pattern=r"^/投喂管理\s+授权\s+(?P<group_id>\S+)\s+(?P<target_user>\S+)$",
@@ -462,7 +461,7 @@ class AdminCommandsMixin:
         )
         return True, f"授权群管理员{target_user}", True
 
-    @Command(
+    @FeedCommand(
         "admin_revoke",
         description="取消群管理员授权（管理员）",
         pattern=r"^/投喂管理\s+取消授权\s+(?P<group_id>\S+)\s+(?P<target_user>\S+)$",
@@ -511,7 +510,7 @@ class AdminCommandsMixin:
         )
         return True, f"取消授权{target_user}", True
 
-    @Command(
+    @FeedCommand(
         "admin_list_groups",
         description="查看已授权的群及管理员（管理员）",
         pattern=r"^/投喂管理\s+群列表$",
@@ -554,7 +553,7 @@ class AdminCommandsMixin:
 
     # ---- 群管理员命令 ----
 
-    @Command(
+    @FeedCommand(
         "admin_group_add_item",
         description="上架群内道具（群管理员）",
         pattern=r"^/投喂管理\s+群上架\s+(?P<name>\S+)\s+(?P<price>\d+)(?:\s+(?P<rest>.+))?$",
@@ -607,7 +606,7 @@ class AdminCommandsMixin:
         )
         return True, f"群上架{name}", True
 
-    @Command(
+    @FeedCommand(
         "admin_group_remove_item",
         description="下架群内道具（群管理员）",
         pattern=r"^/投喂管理\s+群下架\s+(?P<item_name>.+)$",

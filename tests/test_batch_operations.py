@@ -1,8 +1,8 @@
+from datetime import datetime, timedelta
 from importlib import util
 from inspect import Parameter, signature
-from maibot_sdk.components import collect_components
-from maibot_sdk.types import ComponentType
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import asyncio
@@ -16,6 +16,8 @@ import tomllib
 
 import pytest
 import pytest_asyncio
+from maibot_sdk.components import collect_components
+from maibot_sdk.types import ComponentType
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = "feed_bot_test_plugin"
@@ -41,6 +43,7 @@ commands_admin = __import__(f"{PACKAGE_NAME}.commands_admin", fromlist=["*"])
 commands_user = __import__(f"{PACKAGE_NAME}.commands_user", fromlist=["*"])
 config_module = __import__(f"{PACKAGE_NAME}.config", fromlist=["*"])
 db_module = __import__(f"{PACKAGE_NAME}.db", fromlist=["*"])
+group_rules_module = __import__(f"{PACKAGE_NAME}.group_rules", fromlist=["*"])
 plugin_module = __import__(f"{PACKAGE_NAME}.plugin", fromlist=["*"])
 webui_module = __import__(f"{PACKAGE_NAME}.webui_api", fromlist=["*"])
 
@@ -78,7 +81,7 @@ class FakeContext:
 class PluginHarness(UserCommandsMixin, FeedWebUIMixin):
     def __init__(self, db: AsyncDatabase, config_path: Path) -> None:
         self.db = db
-        self.config = FeedBotConfig()
+        self.config = db.config
         self.config.admin.admin_users = ["bot-admin"]
         self.config_file = plugin_module.FeedConfigFile(config_path)
         self.ctx = FakeContext()
@@ -358,7 +361,7 @@ async def test_sign_in_rejects_invalid_persisted_override(
 async def test_get_satiety_initializes_admin_only_group(plugin: PluginHarness) -> None:
     await plugin.db.set_group_admins("group", ["group-admin"])
 
-    satiety = await plugin.db.get_satiety("group", plugin.config)
+    satiety = await plugin.db.get_satiety("group")
 
     assert satiety == pytest.approx(plugin.config.bot_attr.initial_satiety)
     row = await plugin.db.fetchone(
@@ -511,19 +514,31 @@ async def test_feed_rules_separates_group_only_commands(plugin: PluginHarness) -
 
 
 def test_config_schema_uses_chinese_labels() -> None:
-    schema = FeedBotConfig.model_json_schema()
+    schema = FeedBotConfig.model_json_schema(by_alias=False)
     fields = schema["$defs"]["BotAttrConfig"]["properties"]
 
     assert fields["initial_satiety"]["label"] == "初始饱食度"
+    assert fields["mute_commands"]["label"] == "全局指令静默"
+    assert fields["mute_commands"]["default"] is False
     assert fields["seek_feed_messages"]["label"] == "求投喂文案"
     assert schema["$defs"]["SignConfig"]["properties"]["base_points"]["label"] == "默认签到基础积分"
+    assert schema["$defs"]["SignConfig"]["properties"]["max_sign_points"]["label"] == "单次签到积分上限"
 
 
 def test_plugin_and_config_versions_are_synchronized() -> None:
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
 
-    assert manifest["version"] == "1.4.0"
+    assert manifest["version"] == "1.6.0"
     assert FeedBotConfig().plugin.config_version == manifest["version"]
+
+
+def test_sdk_normalizes_legacy_sign_in_cap_without_losing_its_value() -> None:
+    instance = plugin_module.FeedBotPlugin()
+    raw = {"plugin": {"config_version": "1.5.0"}, "sign": {"base_points": 8, "max_consecutive_bonus": 37}}
+    normalized, changed = instance.normalize_plugin_config(raw)
+
+    assert changed
+    assert normalized["sign"] == {"base_points": 8, "consecutive_bonus": 5, "max_sign_points": 37}
 
 
 def test_webui_declares_only_registered_private_apis() -> None:
@@ -570,8 +585,10 @@ async def test_webui_and_qq_share_shops_and_player_state(plugin: PluginHarness) 
     assert "error" in await plugin.webui_item_bonus(global_item["id"], "面包", 8, group_id="group")
     assert "message" in await plugin.webui_item_bonus(local_item["id"], "面包", 10.5, group_id="group")
 
-    assert (await plugin.handle_sign_in(stream_id="stream", user_id="user", group_id="group"))[0] is True
-    assert (await plugin.handle_sign_in(stream_id="private", user_id="user"))[0] is True
+    assert await plugin.handle_sign_in(stream_id="stream", user_id="user", group_id="group") == (
+        True, "签到获得50积分", True
+    )
+    assert await plugin.handle_sign_in(stream_id="private", user_id="user") == (True, "签到获得50积分", True)
     assert (await plugin.handle_buy(
         stream_id="stream", user_id="user", group_id="group", matched_groups={"item_request": "面包 x5"},
     )) == (True, "购买面包 x5", True)
@@ -591,16 +608,16 @@ async def test_webui_and_qq_share_shops_and_player_state(plugin: PluginHarness) 
         matched_groups={"item_request": "面包 x5"},
     )) == (True, "投喂面包 x2", True)
     member = await plugin.webui_member("user", "group")
-    assert member["member"]["points"] == 50
+    assert member["member"]["points"] == 0
     assert member["member"]["signs"] == 1
     assert member["bag"]["rows"][0]["quantity"] == 3
     assert member["bag"]["rows"][0]["bonus"] == 10.5
     assert member["history"]["rows"][0]["reply"] == "好吃！"
-    assert (await plugin.webui_member("user"))["member"]["points"] == 100
+    assert (await plugin.webui_member("user"))["member"]["points"] == 50
     assert (await plugin.webui_member("user", "other"))["member"] is None
     overview = await plugin.webui_group("group")
     assert overview["satiety"] == 100
-    assert overview["points"][0]["value"] == 50
+    assert overview["points"][0]["value"] == 0
     assert overview["feeds"][0]["value"] == 2
     assert overview["history"]["rows"][0]["user_id"] == "user"
 
@@ -676,7 +693,7 @@ async def test_webui_settings_write_toml_and_reload_without_overwriting_runtime_
     path = plugin.config_file.path
     path.write_text(
         '[plugin]\nenabled = true\nconfig_version = "1.4.0"\n'
-        '\n[sign]\nbase_points = 10 # preserve this\n\n[llm]\nmodel = "old-task"\n'
+        '\n[sign]\nbase_points = 10 # preserve this\nmax_consecutive_bonus = 37\n\n[llm]\nmodel = "old-task"\n'
         '\n[[filter.group_admins]]\ngroup_id = "10001"\nadmin_users = "20001" # operator group note\n'
         '\n[other]\nkeep = true\n',
         encoding="utf-8",
@@ -686,11 +703,15 @@ async def test_webui_settings_write_toml_and_reload_without_overwriting_runtime_
     snapshot = await plugin.webui_settings()
     assert snapshot["sign_override"] == 0
     assert snapshot["values"]["llm"]["model"] == "old-task"
+    assert snapshot["values"]["bot_attr"]["mute_commands"] is False
+    assert snapshot["values"]["sign"]["max_sign_points"] == 37
 
     result = await plugin.webui_save_settings(snapshot["revision"], {
         "admin": {"admin_users": ["32100"]},
-        "sign": {"consecutive_bonus": 6},
-        "bot_attr": {"quiet_hours": "22:00-07:30", "seek_feed_messages": ["第一行\n第二行", "想吃面包"]},
+        "sign": {"consecutive_bonus": 6, "max_sign_points": 29},
+        "bot_attr": {
+            "quiet_hours": "22:00-07:30", "mute_commands": True, "seek_feed_messages": ["第一行\n第二行", "想吃面包"]
+        },
         "llm": {"enabled": False, "model": "reply-task", "temperature": 0.4},
         "filter": {"group_admins": [
             {"group_id": "10001", "admin_users": "22222"}, {"group_id": "10002", "admin_users": "33333，44444"},
@@ -699,12 +720,17 @@ async def test_webui_settings_write_toml_and_reload_without_overwriting_runtime_
     assert "message" in result
     saved_text = path.read_text(encoding="utf-8")
     saved = tomllib.loads(saved_text)
-    assert saved["bot_attr"] == {"quiet_hours": "22:00-07:30", "seek_feed_messages": ["第一行\n第二行", "想吃面包"]}
+    assert saved["bot_attr"] == {
+        "quiet_hours": "22:00-07:30", "mute_commands": True, "seek_feed_messages": ["第一行\n第二行", "想吃面包"]
+    }
     assert saved["admin"]["admin_users"] == ["32100"]
+    assert saved["sign"] == {"base_points": 10, "consecutive_bonus": 6, "max_sign_points": 29}
     assert saved["llm"] == {"model": "reply-task", "enabled": False, "temperature": 0.4}
     assert saved["other"] == {"keep": True}
     assert "operator group note" in saved_text
-    assert "# 求投喂安静时段" in saved_text
+    assert "# 全局安静时段" in saved_text
+    assert "mute_commands = true # 全局指令静默" in saved_text
+    assert "max_sign_points = 29 # 单次签到积分上限" in saved_text
     assert await plugin.db.get_sign_points_override() == 0
 
     current = await plugin.webui_settings()
@@ -718,10 +744,12 @@ async def test_webui_settings_write_toml_and_reload_without_overwriting_runtime_
     running_plugin._set_context(plugin.ctx)
     raw_config = tomllib.loads(path.read_text(encoding="utf-8"))
     running_plugin.set_plugin_config(raw_config)
-    await running_plugin.on_config_update("self", raw_config, "1.4.0")
+    await running_plugin.on_config_update("self", raw_config, FeedBotConfig().plugin.config_version)
 
     assert running_plugin._is_bot_admin("32100")
     assert running_plugin.config.bot_attr.quiet_hours == "22:00-07:30"
+    assert running_plugin.db.config.bot_attr.mute_commands is True
+    assert running_plugin.db.config.sign.max_sign_points == 29
     assert await running_plugin.db.get_group_admins("10001") == ["already-authorized"]
     assert await running_plugin.db.get_group_admins("10002") == ["33333", "44444"]
     assert (await running_plugin.handle_sign_in(user_id="user", group_id="10002"))[1] == "签到获得20积分"
@@ -770,3 +798,293 @@ def test_set_sign_points_command_captures_raw_value(
 
     assert matched is not None
     assert matched.group("value") == value
+
+
+@pytest.mark.asyncio
+async def test_webui_group_rules_save_inherit_and_persist(plugin: PluginHarness) -> None:
+    await plugin.db.set_sign_base_points(27)
+    overrides = {
+        "base_points": 0,
+        "initial_satiety": 0,
+        "satiety_decay_rate": 0,
+        "seek_feed_threshold": 0,
+        "seek_feed_cooldown": 0,
+        "quiet_hours": "",
+        "mute_commands": True,
+    }
+    assert "message" in await plugin.webui_save_group_rules("group", overrides)
+    assert await plugin.db.execute("SELECT group_id FROM feed_groups") == []
+    assert await plugin.db.get_enabled_group_ids() == set()
+    assert await plugin.db.list_groups() == [("group", False, [])]
+    assert not plugin.config_file.path.exists()
+
+    plugin.db.close()
+    plugin.db.open()
+    group = await plugin.webui_group("group")
+    assert group["satiety"] == 0
+    assert group["group_rules"]["overrides"] == overrides
+    assert group["group_rules"]["effective"]["base_points"] == 0
+    assert group["group_rules"]["defaults"]["base_points"] == 27
+    assert not group["group_rules"]["quiet_configured"]
+    assert not group["group_rules"]["quiet_now"]
+    assert not await plugin.db.are_group_commands_muted("group")
+    assert await plugin.db.execute("SELECT group_id FROM feed_groups") == []
+
+    other = await plugin.webui_group("other")
+    assert other["satiety"] == plugin.config.bot_attr.initial_satiety
+    assert other["group_rules"]["effective"]["base_points"] == 27
+    assert other["group_rules"]["effective"]["quiet_hours"] == plugin.config.bot_attr.quiet_hours
+    assert not other["group_rules"]["effective"]["mute_commands"]
+
+    assert "message" in await plugin.webui_save_group_rules("group", {})
+    restored = await plugin.webui_group("group")
+    assert restored["group_rules"]["effective"] == other["group_rules"]["effective"]
+    assert restored["group_rules"]["overrides"] == {}
+    assert restored["satiety"] == other["satiety"]
+    assert await plugin.db.list_groups() == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"quiet_hours": "24:00-08:00"},
+        {"satiety_decay_rate": -1},
+        {"seek_feed_cooldown": float("inf")},
+        {"base_points": True},
+        {"base_points": MAX_SIGN_BASE_POINTS + 1},
+        {"max_sign_points": -1},
+        {"enabled": True},
+    ],
+)
+@pytest.mark.asyncio
+async def test_webui_group_rules_reject_invalid_values(plugin: PluginHarness, overrides: dict[str, Any]) -> None:
+    assert "message" in await plugin.webui_save_group_rules("group", {"base_points": 12})
+    assert "error" in await plugin.webui_save_group_rules("group", overrides)
+    assert (await plugin.db.get_group_rules("group")).base_points == 12
+
+
+@pytest.mark.asyncio
+async def test_group_sign_in_caps_total_and_previews_next_reward(
+    plugin: PluginHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 12, 4, 12)
+    monkeypatch.setattr(commands_user, "time", SimpleNamespace(time=now.timestamp))
+    await plugin.db.set_sign_base_points(20)
+    assert "message" in await plugin.webui_save_group_rules(
+        "group", {"base_points": 8, "consecutive_bonus": 7, "max_sign_points": 18}
+    )
+    await _seed_user_and_item(plugin, points=0)
+    yesterday = now - timedelta(days=1)
+    await plugin.db.execute_commit(
+        "UPDATE users SET last_sign_time = ?, consecutive_sign_days = 1 WHERE user_id = 'group:user'",
+        (yesterday.timestamp(),),
+    )
+
+    assert await plugin.handle_sign_in(user_id="user", group_id="group") == (True, "签到获得15积分", True)
+    content = plugin.ctx.send.messages[-1][0]
+    assert "基础8 + 连续奖励7" in content
+    assert "明天继续签到预计获得 18 积分（含连续奖励 10）" in content
+    await plugin.db.execute_commit(
+        "UPDATE users SET last_sign_time = ? WHERE user_id = 'group:user'",
+        (yesterday.timestamp(),),
+    )
+    assert await plugin.handle_sign_in(user_id="user", group_id="group") == (True, "签到获得18积分", True)
+    assert "基础8 + 连续奖励10" in plugin.ctx.send.messages[-1][0]
+    assert await plugin.db.fetchone("SELECT points FROM users WHERE user_id = 'group:user'") == (33,)
+    assert await plugin.handle_sign_in(user_id="user", group_id="other") == (True, "签到获得20积分", True)
+    assert await plugin.handle_sign_in(user_id="user") == (True, "签到获得20积分", True)
+
+
+@pytest.mark.parametrize("cap", [0, 12])
+@pytest.mark.asyncio
+async def test_global_sign_in_cap_applies_even_if_base_exceeds_it(plugin: PluginHarness, cap: int) -> None:
+    plugin.config.sign.max_sign_points = cap
+    await plugin.db.set_sign_base_points(20)
+    await _seed_user_and_item(plugin, points=50)
+
+    assert await plugin.handle_sign_in(user_id="user", group_id="group") == (True, f"签到获得{cap}积分", True)
+    assert f"基础{cap} + 连续奖励0" in plugin.ctx.send.messages[-1][0]
+    assert await plugin.db.fetchone(
+        "SELECT points, total_sign_days FROM users WHERE user_id = 'group:user'"
+    ) == (50 + cap, 1)
+
+
+@pytest.mark.asyncio
+async def test_group_decay_agrees_across_batch_status_and_feeding(
+    plugin: PluginHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timestamp = 10_000.0
+    clock = SimpleNamespace(time=lambda: timestamp)
+    monkeypatch.setattr(db_module, "time", clock)
+    monkeypatch.setattr(commands_user, "time", clock)
+    plugin.config.bot_attr.satiety_decay_rate = 2
+    await plugin.db.set_group_admins("group", ["manager"])
+    assert "message" in await plugin.webui_save_group_rules(
+        "group", {"satiety_decay_rate": 10, "initial_satiety": 80}
+    )
+    assert await plugin.db.get_satiety("group") == 80
+    assert await plugin.db.get_group_admins("group") == ["manager"]
+    await plugin.db.set_satiety(80, "other")
+
+    timestamp += 3600
+    assert await plugin.db.get_satiety("group") == 70
+    assert await plugin.db.get_satiety("other") == 78
+    await plugin.db.apply_satiety_decay_batch()
+    rows = await plugin.db.execute("SELECT group_id, satiety FROM feed_groups ORDER BY group_id")
+    assert rows == [("group", 70), ("other", 78)]
+
+    timestamp += 3600
+    await _seed_user_and_item(plugin, inventory=1, satiety_bonus=5)
+    assert (await plugin.webui_group("group"))["satiety"] == 60
+    result = await plugin.handle_feed(user_id="user", group_id="group", matched_groups={"item_request": "面包"})
+    assert result == (True, "投喂面包 x1", True)
+    assert await plugin.db.get_satiety("group") == 65
+    assert await plugin.db.get_satiety("other") == 76
+
+
+@pytest.mark.asyncio
+async def test_decay_rate_changes_do_not_recalculate_past_hours(
+    plugin: PluginHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timestamp = 10_000.0
+    monkeypatch.setattr(db_module, "time", SimpleNamespace(time=lambda: timestamp))
+    plugin.config.bot_attr.satiety_decay_rate = 2
+    await plugin.db.set_satiety(80, "group")
+    await plugin.db.set_satiety(80, "other")
+
+    timestamp += 3600
+    assert "message" in await plugin.webui_save_group_rules("group", {"satiety_decay_rate": 0, "initial_satiety": 5})
+    assert await plugin.db.get_satiety("group") == 78
+    timestamp += 3600
+    assert await plugin.db.get_satiety("group") == 78
+    assert "message" in await plugin.webui_save_group_rules("group", {})
+    assert await plugin.db.get_satiety("group") == 78
+
+    timestamp += 3600
+    updated = plugin.config.model_copy(deep=True)
+    updated.bot_attr.satiety_decay_rate = 4
+    await plugin.db.reload_config(updated)
+    timestamp += 3600
+    assert await plugin.db.get_satiety("group") == 72
+    assert await plugin.db.get_satiety("other") == 70
+
+
+@pytest.mark.parametrize(
+    ("period", "hour", "expected"),
+    [
+        ("23:00-08:00", 22, False), ("23:00-08:00", 23, True),
+        ("23:00-08:00", 0, True), ("23:00-08:00", 7, True), ("23:00-08:00", 8, False),
+        ("6:00 - 12:00", 6, True), ("6:00 - 12:00", 12, False),
+        ("08:00-08:00", 8, False), ("", 0, False),
+    ],
+)
+def test_group_quiet_hours_include_start_exclude_end(period: str, hour: int, expected: bool) -> None:
+    assert group_rules_module.in_quiet_hours(period, datetime(2026, 12, 4, hour)) is expected
+
+
+def test_equal_quiet_hours_are_not_configured() -> None:
+    assert group_rules_module.quiet_hours_status("8:00-08:00") == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_all_registered_group_commands_are_silent_before_execution(
+    plugin: PluginHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 12, 4, 1)
+    monkeypatch.setattr(group_rules_module, "datetime", SimpleNamespace(now=lambda: now))
+    plugin.config.bot_attr.quiet_hours = "23:00-08:00"
+    assert "message" in await plugin.webui_grant("group", "manager")
+    assert "message" in await plugin.webui_save_group_rules("group", {"mute_commands": True})
+    await _seed_user_and_item(plugin, inventory=2)
+    tables = ("users", "user_inventory", "feed_records", "feed_groups", "shop_items", "plugin_settings", "feed_group_rules")
+    before = [await plugin.db.execute(f"SELECT * FROM {table}") for table in tables]
+
+    commands = [
+        component for component in collect_components(plugin)
+        if component["type"] == ComponentType.COMMAND.value
+    ]
+    assert len(commands) == 23
+    for command in commands:
+        handler = getattr(plugin, command["metadata"]["handler_name"])
+        assert await handler(
+            "stream", "manager", "group",
+            matched_groups={"item_request": "面包", "value": "15"},
+        ) == (True, None, True), command["name"]
+
+    assert plugin.ctx.send.messages == []
+    assert [await plugin.db.execute(f"SELECT * FROM {table}") for table in tables] == before
+    assert (await plugin.webui_group("group"))["group_rules"]["quiet_now"]
+    assert await plugin.handle_sign_in(user_id="user", group_id="other") == (True, "签到获得10积分", True)
+    assert await plugin.handle_sign_in(user_id="user") == (True, "签到获得10积分", True)
+    now = now.replace(hour=8)
+    assert await plugin.handle_sign_in(user_id="user", group_id="group") == (True, "签到获得10积分", True)
+
+
+@pytest.mark.asyncio
+async def test_global_mute_is_inherited_unless_overridden(plugin: PluginHarness, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 4, 1)
+    monkeypatch.setattr(group_rules_module, "datetime", SimpleNamespace(now=lambda: now))
+    plugin.config.bot_attr.quiet_hours = "23:00-08:00"
+    plugin.config.bot_attr.mute_commands = True
+
+    assert "message" in await plugin.webui_save_group_rules("group", {"mute_commands": False})
+    assert "message" in await plugin.webui_save_group_rules("custom", {"quiet_hours": "09:00-10:00"})
+    plugin.db.close()
+    plugin.db.open()
+
+    assert await plugin.handle_feed_rules(user_id="user", group_id="other") == (True, None, True)
+    assert await plugin.handle_feed_rules(user_id="user", group_id="group") == (True, "投喂规则", True)
+    assert await plugin.handle_feed_rules(user_id="user", group_id="custom") == (True, "投喂规则", True)
+    assert await plugin.handle_feed_rules(user_id="user") == (True, "投喂规则", True)
+    settings = (await plugin.webui_group("group"))["group_rules"]
+    assert settings["defaults"]["mute_commands"] is True
+    assert settings["overrides"]["mute_commands"] is False
+    assert settings["effective"]["mute_commands"] is False
+
+    assert "message" in await plugin.webui_save_group_rules("group", {})
+    assert await plugin.handle_feed_rules(user_id="user", group_id="group") == (True, None, True)
+    now = now.replace(hour=9, minute=30)
+    assert await plugin.handle_feed_rules(user_id="user", group_id="group") == (True, "投喂规则", True)
+    assert await plugin.handle_feed_rules(user_id="user", group_id="custom") == (True, None, True)
+
+    plugin.config.bot_attr.mute_commands = False
+    assert "message" in await plugin.webui_save_group_rules("custom", {"quiet_hours": "09:00-10:00", "mute_commands": True})
+    assert await plugin.handle_feed_rules(user_id="user", group_id="custom") == (True, None, True)
+
+
+@pytest.mark.parametrize("legacy_mute", [True, False])
+@pytest.mark.asyncio
+async def test_group_rules_migration_preserves_cap_and_mute(plugin: PluginHarness, legacy_mute: bool) -> None:
+    await plugin.db.execute_commit("DROP TABLE feed_group_rules")
+    mute_definition = "NOT NULL DEFAULT 0" if legacy_mute else ""
+    await plugin.db.execute_commit(
+        f"""
+        CREATE TABLE feed_group_rules (
+            group_id TEXT PRIMARY KEY,
+            base_points INTEGER,
+            consecutive_bonus INTEGER,
+            max_consecutive_bonus INTEGER,
+            initial_satiety REAL,
+            satiety_decay_rate REAL,
+            seek_feed_threshold REAL,
+            seek_feed_cooldown REAL,
+            quiet_hours TEXT,
+            mute_commands INTEGER {mute_definition} CHECK (mute_commands IN (0, 1))
+        )
+        """
+    )
+    await plugin.db.execute_commit(
+        """
+        INSERT INTO feed_group_rules (group_id, base_points, max_consecutive_bonus, quiet_hours, mute_commands)
+        VALUES ('active', 3, 42, '23:00-07:00', 1), ('default', 0, 0, '', 0)
+        """
+    )
+    plugin.db.close()
+    plugin.db.open()
+
+    active = await plugin.db.get_group_rules("active")
+    assert active.max_sign_points == 42
+    assert (active.base_points, active.quiet_hours, active.mute_commands) == (3, "23:00-07:00", True)
+    inherited = await plugin.db.get_group_rules("default")
+    assert (inherited.base_points, inherited.max_sign_points, inherited.quiet_hours) == (0, 0, "")
+    assert inherited.mute_commands is (None if legacy_mute else False)

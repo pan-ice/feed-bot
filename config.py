@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import List
+from typing import List, Tuple
 
 from maibot_sdk import Field, PluginConfigBase
+from pydantic import AliasChoices
 
+LEGACY_SIGN_CAP_KEY = "max_consecutive_bonus"
+MAX_SAFE_INTEGER = 9_007_199_254_740_991
 # 限制持久化覆盖值，避免超大整数在 SQLite 积分运算中溢出。
 MAX_SIGN_BASE_POINTS = 1_000_000
 
@@ -23,7 +26,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "启用投喂插件"},
     )
     config_version: str = Field(
-        default="1.4.0",
+        default="1.6.0",
         description="随插件版本自动更新，不需要手动修改",
         json_schema_extra={"label": "配置版本", "disabled": True},
     )
@@ -44,7 +47,7 @@ class AdminConfig(PluginConfigBase):
 
 
 class SignConfig(PluginConfigBase):
-    """签到配置。"""
+    """签到配置。旧上限键优先于 SDK 补入的新默认值，保存时只使用新键。"""
 
     __ui_label__ = "签到"
     __ui_icon__ = "calendar-check"
@@ -60,11 +63,20 @@ class SignConfig(PluginConfigBase):
         description="每多连续签到一天，额外奖励增加的积分",
         json_schema_extra={"label": "连续签到每日递增"},
     )
-    max_consecutive_bonus: int = Field(
+    max_sign_points: int = Field(
         default=50,
-        description="连续签到的额外奖励上限，不含基础积分",
-        json_schema_extra={"label": "连续签到奖励上限"},
+        ge=0,
+        le=MAX_SAFE_INTEGER,
+        validation_alias=AliasChoices(LEGACY_SIGN_CAP_KEY, "max_sign_points"),
+        description="单次签到发放的总积分上限，包含基础积分和连续奖励；0 表示签到不发积分",
+        json_schema_extra={"label": "单次签到积分上限"},
     )
+
+    def reward(self, consecutive_days: int) -> Tuple[int, int]:
+        """返回实际发放的基础分和连续奖励。"""
+        total = min(self.base_points + (consecutive_days - 1) * self.consecutive_bonus, self.max_sign_points)
+        base = min(self.base_points, self.max_sign_points)
+        return base, total - base
 
 
 class BotAttrConfig(PluginConfigBase):
@@ -96,8 +108,13 @@ class BotAttrConfig(PluginConfigBase):
     )
     quiet_hours: str = Field(
         default="23:00-08:00",
-        description="按宿主时间，在指定时段内不求投喂。使用 24 小时制，可跨午夜（如 23:00-08:00），留空不限",
-        json_schema_extra={"label": "求投喂安静时段"},
+        description="各群默认使用的安静时段，期间不主动求投喂。按宿主时间，可跨午夜（如 23:00-08:00），留空不限",
+        json_schema_extra={"label": "全局安静时段"},
+    )
+    mute_commands: bool = Field(
+        default=False,
+        description="未单独设置的群在各自安静时段内不回复、不执行任何投喂指令（含管理员指令）；私聊不受影响",
+        json_schema_extra={"label": "全局指令静默"},
     )
     seek_feed_messages: List[str] = Field(
         default_factory=lambda: [
