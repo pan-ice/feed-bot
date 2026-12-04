@@ -15,8 +15,10 @@ from .commands_user import FEED_RULES_TEXT, MAX_BATCH_QUANTITY
 from .config import MAX_SAFE_INTEGER
 from .config_file import FeedConfigFile
 from .group_rules import GroupRuleOverrides, quiet_hours_status
+from .qq_roles import is_qq_id
 
 PAGE_SIZE = 20
+QQ_ADMIN_MANAGEMENT_MODES = {"inherit": None, "allow": True, "deny": False}
 
 
 def _valid_id(value: str) -> bool:
@@ -65,9 +67,20 @@ class FeedWebUIMixin(AdminCommandsMixin):
 
     @API("feed_webui_info")
     async def webui_info(self) -> Dict[str, Any]:
+        qq_admin_default = self.db.config.filter.qq_admin_management
         groups = {
-            group_id: {"id": group_id, "name": "", "enabled": enabled, "admins": admins}
-            for group_id, enabled, admins in await self.db.list_groups()
+            group_id: {
+                "id": group_id,
+                "name": "",
+                "enabled": enabled,
+                "suspended": suspended,
+                "admins": admins,
+                "qq_admin_management": enabled and is_qq_id(group_id) and (
+                    qq_admin_default if qq_override is None else qq_override
+                ),
+                "qq_admin_management_override": qq_override,
+            }
+            for group_id, enabled, suspended, admins, qq_override in await self.db.list_groups()
         }
         streams = await self.ctx.chat.get_group_streams()
         if not isinstance(streams, list):
@@ -75,7 +88,10 @@ class FeedWebUIMixin(AdminCommandsMixin):
         for stream in streams:
             group_id = str(stream["group_id"])
             if group_id:
-                group = groups.setdefault(group_id, {"id": group_id, "name": "", "enabled": False, "admins": []})
+                group = groups.setdefault(group_id, {
+                    "id": group_id, "name": "", "enabled": False, "suspended": False,
+                    "admins": [], "qq_admin_management": False, "qq_admin_management_override": None,
+                })
                 if stream["group_name"]:
                     group["name"] = stream["group_name"]
 
@@ -83,8 +99,11 @@ class FeedWebUIMixin(AdminCommandsMixin):
         attr = self.config.bot_attr
         llm = self.config.llm
         return {
-            "groups": sorted(groups.values(), key=lambda group: (not group["enabled"], group["name"], group["id"])),
+            "groups": sorted(
+                groups.values(), key=lambda group: (not group["enabled"], not group["suspended"], group["name"], group["id"])
+            ),
             "bot_admins": self.config.admin.admin_users,
+            "qq_admin_management_default": qq_admin_default,
             "sign_base": await self.db.resolve_sign_base_points(sign.base_points),
             "sign_cap": sign.max_sign_points,
             "reminders": {
@@ -289,11 +308,24 @@ class FeedWebUIMixin(AdminCommandsMixin):
             return {"error": "当前群没有该成员的签到记录"}
         return {"message": f"已重置成员 {user_id} 的签到记录"}
 
+    @API("feed_webui_group_authorization")
+    async def webui_group_authorization(self, group_id: str, suspended: bool) -> Dict[str, str]:
+        if not _valid_id(group_id):
+            return {"error": "请选择有效的群"}
+        if not await self.db.set_group_authorization_suspended(group_id, suspended):
+            return {"error": "该群尚未授权，无法停用或恢复"}
+        if suspended:
+            self._enabled_groups.discard(group_id)
+            return {"message": f"已停用群 {group_id} 的投喂，原有权限和数据已保留。"}
+        self._enabled_groups.add(group_id)
+        return {"message": f"已恢复群 {group_id} 的投喂。"}
+
     @API("feed_webui_grant")
     async def webui_grant(self, group_id: str, user_id: str) -> Dict[str, str]:
         if not _valid_id(group_id) or not _valid_id(user_id):
             return {"error": "请输入有效的群号和管理员 QQ 号"}
-        await self._grant_group_admin(group_id, user_id)
+        if not await self._grant_group_admin(group_id, user_id):
+            return {"error": "该群已停用，请先恢复群投喂再授权管理员"}
         return {"message": f"已启用群 {group_id} 的投喂，并授权管理员 {user_id}"}
 
     @API("feed_webui_revoke")
@@ -305,3 +337,13 @@ class FeedWebUIMixin(AdminCommandsMixin):
         if not await self.db.remove_group_admin(group_id, user_id):
             return {"error": "该成员未被授权为此群的管理员"}
         return {"message": f"已移除群 {group_id} 的管理员 {user_id}，不影响群投喂开关"}
+
+    @API("feed_webui_qq_admin_management")
+    async def webui_qq_admin_management(self, group_id: str, mode: str) -> Dict[str, str]:
+        if not is_qq_id(group_id):
+            return {"error": "请选择有效的 QQ 群"}
+        if mode not in QQ_ADMIN_MANAGEMENT_MODES:
+            return {"error": "请选择跟随全局、允许或禁止"}
+        if not await self.db.set_qq_admin_management(group_id, QQ_ADMIN_MANAGEMENT_MODES[mode]):
+            return {"error": "请先启用该群的投喂功能"}
+        return {"message": "已保存本群的 QQ 群主和管理员权限。"}

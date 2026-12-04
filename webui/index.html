@@ -214,7 +214,12 @@
       <div class="grid">
         <section class="maibot-card stack">
           <h2>授权群与管理员</h2>
-          <p class="muted">首次授权会启用该群；撤销最后一位群管理员也不会停用群投喂。</p>
+          <div class="compact">
+            <h3>当前群投喂状态</h3>
+            <p class="muted" id="group-authorization-scope"></p>
+            <div><button class="maibot-button" type="button" id="group-authorization" hidden>停用群投喂</button></div>
+          </div>
+          <p class="muted">首次授权会启用该群。取消授权只移除指定管理员，不会停用群投喂。</p>
           <form class="compact" id="auth-form">
             <div class="fields">
               <label>目标群号 <input class="maibot-input" name="group_id" id="auth-group" inputmode="numeric" maxlength="128" required></label>
@@ -227,6 +232,21 @@
           </form>
           <div id="group-access"></div>
           <p class="muted" id="bot-admins"></p>
+          <div class="compact">
+            <h3>QQ 群主和管理员</h3>
+            <p class="muted" id="qq-admin-scope"></p>
+            <form class="compact" id="qq-admin-form" hidden>
+              <label>本群管理权限
+                <select class="maibot-select" name="mode">
+                  <option value="inherit" id="qq-admin-inherit">跟随全局</option>
+                  <option value="allow">允许管理本群投喂</option>
+                  <option value="deny">不允许管理本群投喂</option>
+                </select>
+              </label>
+              <div><button class="maibot-button" type="submit">保存本群权限</button></div>
+            </form>
+            <p class="muted">仅允许在本群使用管理指令，不授予 WebUI 登录、插件授权、全局或跨群管理权限。需要支持群成员查询的 QQ 适配器。</p>
+          </div>
         </section>
         <section class="maibot-card stack">
           <h2>全局签到规则</h2>
@@ -316,7 +336,10 @@
           <p class="muted">未开启模型或生成失败时，投喂使用固定回复。</p>
         </section>
         <section class="maibot-card stack">
-          <h2>群授权初始化</h2>
+          <h2>群权限与初始化</h2>
+          <label class="row"><input type="checkbox" data-setting="filter.qq_admin_management"> 默认允许 QQ 群主和管理员管理本群投喂</label>
+          <p class="muted">只对已授权、正在启用并跟随全局的 QQ 群生效。本群单独设置优先，不会自动授权新群或恢复停用群。</p>
+          <h3>群首次授权</h3>
           <p class="muted">只在首次启用对应群时使用。已有群的管理员请在「权限和规则」中维护。</p>
           <div class="compact" id="basic-groups" aria-label="首次授权的群列表"></div>
           <div><button class="maibot-button" type="button" id="add-group">添加初始授权群</button></div>
@@ -482,12 +505,42 @@
     byId('item-details').open = false;
   }
 
+  function groupStatus(group) {
+    if (group.suspended) return '已停用';
+    return group.enabled ? '已授权' : '未授权';
+  }
+
+  function qqAdminMode(group) {
+    const override = group.qq_admin_management_override;
+    if (override === null) return 'inherit';
+    return override ? 'allow' : 'deny';
+  }
+
+  function qqAdminDefaultLabel() {
+    return state.info?.qq_admin_management_default ? '跟随全局（允许）' : '跟随全局（禁止）';
+  }
+
   function showScope() {
     const group = currentGroup();
     byId('group').value = state.group;
-    byId('scope-state').textContent = group ? (group.enabled ? '已授权，可投喂' : '未授权，群指令未启用') : '私聊 / 通用设置';
+    byId('scope-state').textContent = group ? groupStatus(group) : '私聊 / 通用设置';
     byId('shop-scope').value = shopGroup();
     byId('auth-group').value = state.group;
+    const authorization = byId('group-authorization');
+    const canToggle = group && (group.enabled || group.suspended);
+    authorization.hidden = !canToggle;
+    authorization.textContent = group?.suspended ? '恢复群投喂' : '停用群投喂';
+    authorization.classList.toggle('maibot-button-danger', Boolean(group?.enabled));
+    byId('group-authorization-scope').textContent = canToggle
+      ? `${groupLabel(group)} · ${groupStatus(group)}` : '请在上方选择一个已授权的群。';
+    const qqAdminForm = byId('qq-admin-form');
+    const eligible = group?.enabled && /^[1-9][0-9]{0,18}$/.test(group.id);
+    qqAdminForm.hidden = !eligible;
+    qqAdminForm.elements.namedItem('mode').value = eligible ? qqAdminMode(group) : 'inherit';
+    byId('qq-admin-inherit').textContent = qqAdminDefaultLabel();
+    byId('qq-admin-scope').textContent = eligible
+      ? `${groupLabel(group)} · 当前${group.qq_admin_management ? '允许' : '禁止'}群角色管理`
+      : '请在上方选择一个正在启用的 QQ 群。';
     byId('command-operation').options[2].disabled = !group;
     if (!group && byId('command-operation').value === '投喂') byId('command-operation').value = '签到';
     showCommand(false);
@@ -508,16 +561,18 @@
     select.replaceChildren(new Option('私聊记录 / 不选群', ''));
     shops.replaceChildren(new Option('全局商店', ''));
     for (const group of info.groups) {
-      const label = groupLabel(group);
+      const label = group.enabled ? groupLabel(group) : `${groupLabel(group)} · ${groupStatus(group)}`;
       select.add(new Option(label, group.id));
-      shops.add(new Option(group.enabled ? label : `${label} · 未授权`, group.id));
+      shops.add(new Option(label, group.id));
     }
     byId('sign-summary').textContent = `全局基础积分：${number(info.sign_base)} · 单次签到积分上限：${number(info.sign_cap)}。`;
     byId('rules').textContent = info.rules;
     byId('command-form').elements.namedItem('quantity').max = info.max_quantity;
     byId('bot-admins').textContent = `Bot 管理员：${info.bot_admins.join('、') || '未配置'}`;
-    showTable('group-access', ['已启用群', '群管理员'], info.groups.filter((group) => group.enabled).map((group) => [
-      groupLabel(group), group.admins.join('、') || '无',
+    const qqAdminModes = { inherit: qqAdminDefaultLabel(), allow: '单独允许', deny: '单独禁止' };
+    showTable('group-access', ['群聊', '状态', '手动授权的管理员', 'QQ 群角色配置'], info.groups.filter((group) => group.enabled || group.suspended).map((group) => [
+      groupLabel(group), groupStatus(group), group.admins.join('、') || '无',
+      /^[1-9][0-9]{0,18}$/.test(group.id) ? qqAdminModes[qqAdminMode(group)] : '—',
     ]), '没有已授权的群。');
     showScope();
     await loadTab();
@@ -593,7 +648,7 @@
     const { llm, model } = state.info.reminders;
     const quietPeriod = result.group_rules.quiet_configured ? rules.quiet_hours : '无';
     let reminderStatus;
-    if (!currentGroup().enabled) reminderStatus = '当前群未授权，不发送求投喂';
+    if (!currentGroup().enabled) reminderStatus = `当前群${groupStatus(currentGroup())}，不发送求投喂`;
     else if (rules.seek_feed_threshold === 0) reminderStatus = '主动求投喂已关闭（阈值为 0）';
     else if (result.group_rules.quiet_now) reminderStatus = '当前处于安静时段，不发送求投喂';
     else reminderStatus = `低于 ${number(rules.seek_feed_threshold)} 时检查求投喂`;
@@ -894,6 +949,15 @@
     if (!submitter) return;
     save(submitter.value, { group_id: formText(form, 'group_id'), user_id: formText(form, 'user_id') }, refresh);
   });
+  byId('group-authorization').addEventListener('click', () => {
+    const group = currentGroup();
+    if (group && (group.enabled || group.suspended)) {
+      save('group_authorization', { group_id: group.id, suspended: !group.suspended }, refresh);
+    }
+  });
+  onForm('qq-admin-form', (form) => save('qq_admin_management', {
+    group_id: state.group, mode: formText(form, 'mode'),
+  }, refresh));
   byId('command-form').addEventListener('input', () => showCommand(false));
   onForm('command-form', () => showCommand(true));
 

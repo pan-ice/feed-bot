@@ -100,6 +100,7 @@
                 "filter": {
                   "type": "object",
                   "properties": {
+                    "qq_admin_management": {"type": "boolean"},
                     "group_admins": {
                       "type": "array",
                       "max_items": 200,
@@ -186,6 +187,22 @@
           "parameters": {
             "group_id": {"type": "string", "required": true, "max_length": 128},
             "user_id": {"type": "string", "required": true, "max_length": 128}
+          }
+        },
+        "group_authorization": {
+          "api": "feed_webui_group_authorization",
+          "confirmation": "确认更改当前群的投喂授权状态？停用后会停止响应群指令和发送求投喂，已保存的权限和数据不变。",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "suspended": {"type": "boolean", "required": true}
+          }
+        },
+        "qq_admin_management": {
+          "api": "feed_webui_qq_admin_management",
+          "confirmation": "确认修改当前群的 QQ 群主和管理员投喂权限？",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 19},
+            "mode": {"type": "string", "required": true, "choices": ["inherit", "allow", "deny"]}
           }
         },
         "revoke": {

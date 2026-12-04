@@ -355,6 +355,26 @@ class AsyncDatabase:
                     (self._serialize_admin_list(admins), gid),
                 )
 
+        if "qq_admin_management_override" not in feed_group_columns:
+            self._db.execute(
+                """
+                ALTER TABLE feed_groups ADD COLUMN qq_admin_management_override INTEGER
+                CHECK (qq_admin_management_override IN (0, 1))
+                """
+            )
+            if "qq_admin_management" in feed_group_columns:
+                self._db.execute(
+                    "UPDATE feed_groups SET qq_admin_management_override = 1 WHERE qq_admin_management = 1"
+                )
+
+        if "authorization_suspended" not in feed_group_columns:
+            self._db.execute(
+                """
+                ALTER TABLE feed_groups ADD COLUMN authorization_suspended INTEGER NOT NULL DEFAULT 0
+                CHECK (authorization_suspended IN (0, 1))
+                """
+            )
+
         self._migrate_group_enabled_authorization()
 
     def _init_group_rules_table(self) -> None:
@@ -666,11 +686,18 @@ class AsyncDatabase:
 
         await self.run_in_transaction(_save)
 
-    async def are_group_commands_muted(self, group_id: str) -> bool:
-        row = await self.fetchone(
-            "SELECT mute_commands, quiet_hours FROM feed_group_rules WHERE group_id = ?", (group_id,)
+    async def should_ignore_group_commands(self, group_id: str) -> bool:
+        [(suspended, mute_override, quiet_override)] = await self.execute(
+            """
+            SELECT feed_groups.authorization_suspended, feed_group_rules.mute_commands, feed_group_rules.quiet_hours
+            FROM (SELECT ? AS group_id) AS target
+            LEFT JOIN feed_groups USING (group_id)
+            LEFT JOIN feed_group_rules USING (group_id)
+            """,
+            (group_id,),
         )
-        mute_override, quiet_override = row if row is not None else (None, None)
+        if suspended:
+            return True
         defaults = self.config.bot_attr
         mute_commands = defaults.mute_commands if mute_override is None else bool(mute_override)
         period = defaults.quiet_hours if quiet_override is None else quiet_override
@@ -874,21 +901,57 @@ class AsyncDatabase:
     async def get_enabled_group_ids(self) -> set[str]:
         """获取数据库中已启用的群号。"""
         rows = await self.execute(
-            "SELECT group_id FROM feed_groups WHERE enabled = 1 AND group_id != ''"
+            "SELECT group_id FROM feed_groups WHERE enabled = 1 AND authorization_suspended = 0 AND group_id != ''"
         )
         return {str(row[0]) for row in rows}
 
-    async def list_groups(self) -> List[Tuple[str, bool, List[str]]]:
+    async def set_group_authorization_suspended(self, group_id: str, suspended: bool) -> bool:
+        """停用或恢复已授权的群，不更改已保存的群权限。"""
+        changed = await self.execute_rowcount(
+            "UPDATE feed_groups SET authorization_suspended = ? WHERE group_id = ? AND enabled = 1",
+            (suspended, group_id),
+        )
+        return changed > 0
+
+    async def qq_admin_management_enabled(self, group_id: str) -> bool:
+        row = await self.fetchone(
+            """
+            SELECT 1 FROM feed_groups
+            WHERE group_id = ? AND enabled = 1 AND authorization_suspended = 0
+                AND COALESCE(qq_admin_management_override, ?) = 1
+            """,
+            (group_id, self.config.filter.qq_admin_management),
+        )
+        return row is not None
+
+    async def set_qq_admin_management(self, group_id: str, allowed: bool | None) -> bool:
+        changed = await self.execute_rowcount(
+            """
+            UPDATE feed_groups SET qq_admin_management_override = ?
+            WHERE group_id = ? AND enabled = 1 AND authorization_suspended = 0
+            """,
+            (allowed, group_id),
+        )
+        return changed > 0
+
+    async def list_groups(self) -> List[Tuple[str, bool, bool, List[str], bool | None]]:
         rows = await self.execute(
             """
-            SELECT group_id, enabled, group_admin_users FROM feed_groups WHERE group_id != ''
+            SELECT group_id, enabled, authorization_suspended, group_admin_users, qq_admin_management_override
+            FROM feed_groups WHERE group_id != ''
             UNION ALL
-            SELECT group_id, 0, '' FROM feed_group_rules
+            SELECT group_id, 0, 0, '', NULL FROM feed_group_rules
             WHERE NOT EXISTS (SELECT 1 FROM feed_groups WHERE feed_groups.group_id = feed_group_rules.group_id)
             ORDER BY group_id
             """
         )
-        return [(group_id, bool(enabled), self._parse_admin_str(admins)) for group_id, enabled, admins in rows]
+        return [
+            (
+                group_id, bool(enabled) and not suspended, bool(suspended), self._parse_admin_str(admins),
+                None if qq_override is None else bool(qq_override),
+            )
+            for group_id, enabled, suspended, admins, qq_override in rows
+        ]
 
     async def set_group_admins(self, group_id: str, admins: list[str]) -> None:
         """设置群的管理员列表（覆盖写入）。若群记录不存在则创建。"""
@@ -903,9 +966,9 @@ class AsyncDatabase:
             (group_id, raw, now, raw),
         )
 
-    async def add_group_admin(self, group_id: str, user_id: str) -> None:
-        """追加群管理员。若群记录不存在则创建。"""
-        await self._change_group_admin(group_id, user_id, grant=True)
+    async def add_group_admin(self, group_id: str, user_id: str) -> bool:
+        """追加群管理员，若群已停用则拒绝授权。"""
+        return await self._change_group_admin(group_id, user_id, grant=True)
 
     async def remove_group_admin(self, group_id: str, user_id: str) -> bool:
         """移除群管理员。"""
@@ -913,10 +976,15 @@ class AsyncDatabase:
 
     async def _change_group_admin(self, group_id: str, user_id: str, *, grant: bool) -> bool:
         def _change(cursor: sqlite3.Cursor) -> bool:
-            cursor.execute("SELECT group_admin_users FROM feed_groups WHERE group_id = ?", (group_id,))
+            cursor.execute(
+                "SELECT group_admin_users, authorization_suspended FROM feed_groups WHERE group_id = ?",
+                (group_id,),
+            )
             row = cursor.fetchone()
             admins = self._parse_admin_str(row[0]) if row else []
             if grant:
+                if row is not None and row[1]:
+                    return False
                 if user_id not in admins:
                     admins.append(user_id)
                 cursor.execute(
@@ -939,10 +1007,9 @@ class AsyncDatabase:
         return await self.run_in_transaction(_change)
 
     async def initialize_group_admins_from_config(self, config: FeedBotConfig) -> None:
-        """使用 config.toml 初始化数据库中尚不存在的授权群。
+        """使用 config.toml 初始化尚未授权的群。
 
-        数据库是运行时授权的唯一来源。配置只负责初始化新群，不能覆盖
-        已经通过授权或取消授权指令修改过的群管理员列表。
+        已授权群（包括已停用群）保留数据库中的状态和管理员列表。
         """
         for item in config.filter.group_admins:
             gid = item.gid()

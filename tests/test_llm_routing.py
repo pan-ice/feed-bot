@@ -267,3 +267,29 @@ async def test_seek_feed_does_not_send_if_quiet_hours_begin_while_generating(mon
 
     assert harness.ctx.send.messages == []
     assert harness.db.reminders == []
+
+
+@pytest.mark.parametrize("during_generation", [False, True], ids=["before-check", "while-generating"])
+@pytest.mark.asyncio
+async def test_seek_feed_skips_suspended_group(
+    monkeypatch: pytest.MonkeyPatch, during_generation: bool
+) -> None:
+    harness = LoopHarness()
+    harness.config.bot_attr.quiet_hours = ""
+    harness.ctx.chat.streams.append({"group_id": "other", "session_id": "other-stream"})
+    suspended = set() if during_generation else {"group"}
+    generation_calls = 0
+
+    async def generate(**kwargs: Any) -> dict[str, str]:
+        nonlocal generation_calls
+        generation_calls += 1
+        suspended.add("group")
+        return {"response": "来投喂吧"}
+
+    monkeypatch.setattr(harness, "_is_group_enabled", lambda group_id: group_id not in suspended)
+    monkeypatch.setattr(harness, "_generate_llm", generate)
+    await asyncio.wait_for(harness._seek_feed_loop(), timeout=1)
+
+    assert generation_calls == (2 if during_generation else 1)
+    assert harness.ctx.send.messages == [("来投喂吧", "other-stream")]
+    assert harness.db.reminders == ["other"]

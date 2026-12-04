@@ -26,7 +26,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "启用投喂插件"},
     )
     config_version: str = Field(
-        default="1.6.0",
+        default="1.7.0",
         description="随插件版本自动更新，不需要手动修改",
         json_schema_extra={"label": "配置版本", "disabled": True},
     )
@@ -153,12 +153,17 @@ class GroupAdminEntry(PluginConfigBase):
 
 
 class FilterConfig(PluginConfigBase):
-    """触发控制配置。"""
+    """群权限与初始化配置。"""
 
-    __ui_label__ = "群授权初始化"
+    __ui_label__ = "群权限与初始化"
     __ui_icon__ = "filter"
     __ui_order__ = 4
 
+    qq_admin_management: bool = Field(
+        default=False,
+        description="开启后，已授权且未单独设置的 QQ 群允许群主和管理员管理本群投喂；不授予全局或跨群权限",
+        json_schema_extra={"label": "全局默认允许 QQ 群主和管理员管理投喂"},
+    )
     group_admins: List[GroupAdminEntry] = Field(
         default_factory=list,
         description="仅首次启用登记的群。已启用群以数据库授权为准，应在投喂管理页中修改",

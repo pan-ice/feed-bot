@@ -172,7 +172,7 @@ class LoopTasksMixin:
                             try:
                                 current_rules = await self.db.get_group_rules(stream_group_id)
                                 period = current_rules.apply_bot_attr(self.config.bot_attr).quiet_hours
-                                if in_quiet_hours(period):
+                                if not self._is_group_enabled(stream_group_id) or in_quiet_hours(period):
                                     continue
                                 await self.ctx.send.text(seek_msg, stream_session_id)
                                 # 更新最后求喂时间

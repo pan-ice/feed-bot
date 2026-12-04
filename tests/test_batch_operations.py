@@ -71,10 +71,23 @@ class FakeChat:
         return [{"group_id": "group", "group_name": "投喂测试群"}, {"group_id": "other", "group_name": "其它群"}]
 
 
+class FakeAPI:
+    def __init__(self) -> None:
+        self.member: Any = None
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def call(self, api_name: str, **kwargs: Any) -> Any:
+        self.calls.append((api_name, kwargs))
+        if isinstance(self.member, Exception):
+            raise self.member
+        return self.member
+
+
 class FakeContext:
     def __init__(self) -> None:
         self.send = FakeSend()
         self.chat = FakeChat()
+        self.api = FakeAPI()
         self.logger = logging.getLogger("feed_bot_test")
 
 
@@ -528,7 +541,7 @@ def test_config_schema_uses_chinese_labels() -> None:
 def test_plugin_and_config_versions_are_synchronized() -> None:
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
 
-    assert manifest["version"] == "1.6.0"
+    assert manifest["version"] == "1.7.0"
     assert FeedBotConfig().plugin.config_version == manifest["version"]
 
 
@@ -551,6 +564,7 @@ def test_webui_declares_only_registered_private_apis() -> None:
     }
     (page,) = manifest["pages"]
     assert (PLUGIN_DIR / page["entry"]).is_file()
+    assert page["actions"]["group_authorization"]["confirmation"]
     bindings = [*page["queries"].values(), *page["actions"].values()]
     assert {binding["api"] for binding in bindings} == set(registered)
     for binding in bindings:
@@ -561,7 +575,7 @@ def test_webui_declares_only_registered_private_apis() -> None:
         assert set(signature(handler).parameters) == set(parameters)
         for name, parameter in signature(handler).parameters.items():
             assert parameters[name].get("required", False) == (parameter.default is Parameter.empty)
-    for action in ("archive_item", "points", "reset_sign", "save_settings", "grant", "revoke"):
+    for action in ("archive_item", "points", "reset_sign", "save_settings", "grant", "revoke", "qq_admin_management"):
         assert page["actions"][action]["confirmation"]
 
 
@@ -645,7 +659,62 @@ async def test_webui_admin_permissions_and_read_only_overview(plugin: PluginHarn
 
     plugin.db.close()
     plugin.db.open()
-    assert await plugin.db.list_groups() == [("group", True, ["bot-admin"])]
+    assert await plugin.db.list_groups() == [("group", True, False, ["bot-admin"], None)]
+
+
+@pytest.mark.asyncio
+async def test_webui_group_authorization_persists_without_losing_data(plugin: PluginHarness) -> None:
+    group_id = "10001"
+    plugin.config.bot_attr.quiet_hours = ""
+    assert "error" in await plugin.webui_group_authorization("", True)
+    await plugin.db.set_satiety(50, group_id)
+    for suspended in (True, False):
+        assert "error" in await plugin.webui_group_authorization(group_id, suspended)
+    assert await plugin.db.get_enabled_group_ids() == set()
+
+    assert "message" in await plugin.webui_grant(group_id, "manager")
+    assert "message" in await plugin.webui_qq_admin_management(group_id, "allow")
+    overrides = {"base_points": 12, "satiety_decay_rate": 0}
+    assert "message" in await plugin.webui_save_group_rules(group_id, overrides)
+    assert "message" in await plugin.webui_add_item("面包", 5, 7)
+    assert "message" in await plugin.webui_points("user", group_id, 30)
+    command = {"stream_id": "stream", "user_id": "user", "group_id": group_id, "matched_groups": {"item_request": "面包 x2"}}
+    assert await plugin.handle_buy(**command) == (True, "购买面包 x2", True)
+    command["matched_groups"] = {"item_request": "面包"}
+    assert await plugin.handle_feed(**command) == (True, "投喂面包 x1", True)
+    member_before = await plugin.webui_member("user", group_id)
+
+    assert "message" in await plugin.webui_group_authorization(group_id, True)
+    assert not plugin._is_group_enabled(group_id)
+    assert not await plugin.db.qq_admin_management_enabled(group_id)
+    assert "error" in await plugin.webui_grant(group_id, "new-manager")
+    assert await plugin.handle_admin_grant(
+        user_id="bot-admin", matched_groups={"group_id": group_id, "target_user": "new-manager"},
+    ) == (False, "群投喂已停用", True)
+
+    plugin.config.filter.group_admins = [GroupAdminEntry(group_id=group_id, admin_users="config-manager")]
+    await plugin.db.reload_config(plugin.config)
+    await plugin.db.initialize_group_admins_from_config(plugin.config)
+    assert await plugin.db.get_enabled_group_ids() == set()
+    plugin.db.close()
+    plugin.db.open()
+    await plugin.db.initialize_group_admins_from_config(plugin.config)
+    plugin._enabled_groups = await plugin.db.get_enabled_group_ids()
+    stopped_group = next(group for group in (await plugin.webui_info())["groups"] if group["id"] == group_id)
+    assert stopped_group == {
+        "id": group_id, "name": "", "enabled": False, "suspended": True,
+        "admins": ["manager"], "qq_admin_management": False, "qq_admin_management_override": True,
+    }
+    assert await plugin.handle_sign_in(user_id="user", group_id=group_id) == (True, None, True)
+    assert (await plugin.webui_group(group_id))["group_rules"]["overrides"] == overrides
+    assert await plugin.webui_member("user", group_id) == member_before
+
+    assert "message" in await plugin.webui_group_authorization(group_id, False)
+    assert plugin._is_group_enabled(group_id)
+    assert await plugin.db.get_enabled_group_ids() == {group_id}
+    assert await plugin.db.qq_admin_management_enabled(group_id)
+    assert await plugin.db.get_group_admins(group_id) == ["manager"]
+    assert await plugin.handle_sign_in(user_id="user", group_id=group_id) == (True, "签到获得12积分", True)
 
 
 @pytest.mark.asyncio
@@ -705,6 +774,7 @@ async def test_webui_settings_write_toml_and_reload_without_overwriting_runtime_
     assert snapshot["values"]["llm"]["model"] == "old-task"
     assert snapshot["values"]["bot_attr"]["mute_commands"] is False
     assert snapshot["values"]["sign"]["max_sign_points"] == 37
+    assert snapshot["values"]["filter"]["qq_admin_management"] is False
 
     result = await plugin.webui_save_settings(snapshot["revision"], {
         "admin": {"admin_users": ["32100"]},
@@ -713,7 +783,7 @@ async def test_webui_settings_write_toml_and_reload_without_overwriting_runtime_
             "quiet_hours": "22:00-07:30", "mute_commands": True, "seek_feed_messages": ["第一行\n第二行", "想吃面包"]
         },
         "llm": {"enabled": False, "model": "reply-task", "temperature": 0.4},
-        "filter": {"group_admins": [
+        "filter": {"qq_admin_management": True, "group_admins": [
             {"group_id": "10001", "admin_users": "22222"}, {"group_id": "10002", "admin_users": "33333，44444"},
         ]},
     })
@@ -726,10 +796,12 @@ async def test_webui_settings_write_toml_and_reload_without_overwriting_runtime_
     assert saved["admin"]["admin_users"] == ["32100"]
     assert saved["sign"] == {"base_points": 10, "consecutive_bonus": 6, "max_sign_points": 29}
     assert saved["llm"] == {"model": "reply-task", "enabled": False, "temperature": 0.4}
+    assert saved["filter"]["qq_admin_management"] is True
     assert saved["other"] == {"keep": True}
     assert "operator group note" in saved_text
     assert "# 全局安静时段" in saved_text
     assert "mute_commands = true # 全局指令静默" in saved_text
+    assert "qq_admin_management = true # 全局默认允许 QQ 群主和管理员管理投喂" in saved_text
     assert "max_sign_points = 29 # 单次签到积分上限" in saved_text
     assert await plugin.db.get_sign_points_override() == 0
 
@@ -749,6 +821,8 @@ async def test_webui_settings_write_toml_and_reload_without_overwriting_runtime_
     assert running_plugin._is_bot_admin("32100")
     assert running_plugin.config.bot_attr.quiet_hours == "22:00-07:30"
     assert running_plugin.db.config.bot_attr.mute_commands is True
+    assert running_plugin.db.config.filter.qq_admin_management is True
+    assert await running_plugin.db.qq_admin_management_enabled("10001")
     assert running_plugin.db.config.sign.max_sign_points == 29
     assert await running_plugin.db.get_group_admins("10001") == ["already-authorized"]
     assert await running_plugin.db.get_group_admins("10002") == ["33333", "44444"]
@@ -815,7 +889,7 @@ async def test_webui_group_rules_save_inherit_and_persist(plugin: PluginHarness)
     assert "message" in await plugin.webui_save_group_rules("group", overrides)
     assert await plugin.db.execute("SELECT group_id FROM feed_groups") == []
     assert await plugin.db.get_enabled_group_ids() == set()
-    assert await plugin.db.list_groups() == [("group", False, [])]
+    assert await plugin.db.list_groups() == [("group", False, False, [], None)]
     assert not plugin.config_file.path.exists()
 
     plugin.db.close()
@@ -827,7 +901,7 @@ async def test_webui_group_rules_save_inherit_and_persist(plugin: PluginHarness)
     assert group["group_rules"]["defaults"]["base_points"] == 27
     assert not group["group_rules"]["quiet_configured"]
     assert not group["group_rules"]["quiet_now"]
-    assert not await plugin.db.are_group_commands_muted("group")
+    assert not await plugin.db.should_ignore_group_commands("group")
     assert await plugin.db.execute("SELECT group_id FROM feed_groups") == []
 
     other = await plugin.webui_group("other")
@@ -986,15 +1060,20 @@ def test_equal_quiet_hours_are_not_configured() -> None:
     assert group_rules_module.quiet_hours_status("8:00-08:00") == (False, False)
 
 
+@pytest.mark.parametrize("suspended", [False, True], ids=["quiet-hours", "authorization-suspended"])
 @pytest.mark.asyncio
 async def test_all_registered_group_commands_are_silent_before_execution(
-    plugin: PluginHarness, monkeypatch: pytest.MonkeyPatch
+    plugin: PluginHarness, monkeypatch: pytest.MonkeyPatch, suspended: bool
 ) -> None:
     now = datetime(2026, 12, 4, 1)
     monkeypatch.setattr(group_rules_module, "datetime", SimpleNamespace(now=lambda: now))
-    plugin.config.bot_attr.quiet_hours = "23:00-08:00"
+    plugin.config.bot_attr.quiet_hours = "" if suspended else "23:00-08:00"
     assert "message" in await plugin.webui_grant("group", "manager")
-    assert "message" in await plugin.webui_save_group_rules("group", {"mute_commands": True})
+    assert "message" in await plugin.webui_grant("other", "other-manager")
+    if suspended:
+        assert "message" in await plugin.webui_group_authorization("group", True)
+    else:
+        assert "message" in await plugin.webui_save_group_rules("group", {"mute_commands": True})
     await _seed_user_and_item(plugin, inventory=2)
     tables = ("users", "user_inventory", "feed_records", "feed_groups", "shop_items", "plugin_settings", "feed_group_rules")
     before = [await plugin.db.execute(f"SELECT * FROM {table}") for table in tables]
@@ -1008,15 +1087,19 @@ async def test_all_registered_group_commands_are_silent_before_execution(
         handler = getattr(plugin, command["metadata"]["handler_name"])
         assert await handler(
             "stream", "manager", "group",
-            matched_groups={"item_request": "面包", "value": "15"},
+            matched_groups={"item_request": "面包", "value": "15", "group_id": "group", "target_user": "new-admin"},
         ) == (True, None, True), command["name"]
 
     assert plugin.ctx.send.messages == []
     assert [await plugin.db.execute(f"SELECT * FROM {table}") for table in tables] == before
-    assert (await plugin.webui_group("group"))["group_rules"]["quiet_now"]
+    assert (await plugin.webui_group("group"))["group_rules"]["quiet_now"] is not suspended
+    assert plugin._is_group_enabled("other")
     assert await plugin.handle_sign_in(user_id="user", group_id="other") == (True, "签到获得10积分", True)
     assert await plugin.handle_sign_in(user_id="user") == (True, "签到获得10积分", True)
-    now = now.replace(hour=8)
+    if suspended:
+        assert "message" in await plugin.webui_group_authorization("group", False)
+    else:
+        now = now.replace(hour=8)
     assert await plugin.handle_sign_in(user_id="user", group_id="group") == (True, "签到获得10积分", True)
 
 
@@ -1088,3 +1171,238 @@ async def test_group_rules_migration_preserves_cap_and_mute(plugin: PluginHarnes
     inherited = await plugin.db.get_group_rules("default")
     assert (inherited.base_points, inherited.max_sign_points, inherited.quiet_hours) == (0, 0, "")
     assert inherited.mute_commands is (None if legacy_mute else False)
+
+
+def _qq_group_command(client_type: str | None = "snowluma") -> dict[str, Any]:
+    metadata = {"napcat_message_type": "group"}
+    if client_type is not None:
+        metadata["client_type"] = client_type
+    return {
+        "stream_id": "qq-stream", "group_id": "10001", "user_id": "20002", "platform": "qq",
+        "message": {
+            "platform": "qq",
+            "message_info": {
+                "group_info": {"group_id": "10001"},
+                "user_info": {"user_id": "20002"},
+                "additional_config": metadata,
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("role", "client_type", "adapter"),
+    [
+        ("owner", None, "napcat-adapter"),
+        ("admin", "snowluma", "snowluma-adapter"),
+        ("admin", "napcat", "snowluma-adapter"),
+        ("owner", "onebot_v11", "snowluma-adapter"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_qq_group_managers_can_operate_only_with_current_role(
+    plugin: PluginHarness, role: str, client_type: str | None, adapter: str
+) -> None:
+    command = _qq_group_command(client_type)
+    plugin.config.bot_attr.satiety_decay_rate = 0
+    plugin.ctx.api.member = {"group_id": 10001, "user_id": 20002, "role": role}
+    assert "message" in await plugin.webui_grant("10001", "manual-admin")
+    assert "message" in await plugin.webui_qq_admin_management("10001", "allow")
+
+    assert (await plugin.handle_admin_group_add_item(**command, matched_groups={"name": "面包", "price": "5"}))[0]
+    assert (await plugin.handle_admin_modify_satiety(
+        **command, matched_groups={"scope": "群", "item_name": "面包", "satiety": "12"}
+    ))[0]
+    assert (await plugin.webui_shop("10001"))["rows"][0]["bonus"] == 12
+    assert (await plugin.handle_admin_attr(**command, matched_groups={"attr_key": "satiety", "attr_value": "65"}))[0]
+    assert await plugin.db.get_satiety("10001") == 65
+    assert (await plugin.handle_admin_points(**command, matched_groups={"target_user": "30003", "amount": "7"}))[0]
+    assert (await plugin.handle_sign_in(user_id="30003", group_id="10001"))[0]
+    assert (await plugin.handle_admin_reset_sign(**command, matched_groups={"target_user": "30003"}))[0]
+    member = (await plugin.webui_member("30003", "10001"))["member"]
+    assert (member["points"], member["signs"]) == (17, 0)
+    assert (await plugin.handle_admin_group_remove_item(**command, matched_groups={"item_name": "面包"}))[0]
+    assert (await plugin.webui_shop("10001"))["rows"] == []
+    assert await plugin.db.get_group_admins("10001") == ["manual-admin"]
+
+    plugin.ctx.api.member["role"] = "member"
+    assert await plugin.handle_admin_group_add_item(**command, matched_groups={"name": "曲奇", "price": "5"}) == (
+        False, "非管理员", True
+    )
+    assert plugin.ctx.api.calls == [(
+        f"maibot-team.{adapter}.adapter.napcat.group.get_group_member_info",
+        {"version": "1", "group_id": "10001", "user_id": "20002", "no_cache": True},
+    )] * 7
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        {"group_id": 10002, "user_id": 20002, "role": "owner"},
+        {"group_id": 10001, "user_id": 20003, "role": "owner"},
+        {"group_id": 10001, "user_id": 20002, "role": "unknown"},
+        {"success": False, "group_id": 10001, "user_id": 20002, "role": "owner"},
+        None,
+        RuntimeError("adapter offline"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_qq_group_manager_requires_verified_member(plugin: PluginHarness, member: Any) -> None:
+    await plugin.webui_grant("10001", "manual-admin")
+    await plugin.webui_qq_admin_management("10001", "allow")
+    plugin.ctx.api.member = member
+
+    assert await plugin.handle_admin_group_add_item(
+        **_qq_group_command(), matched_groups={"name": "面包", "price": "5"},
+    ) == (False, "非管理员", True)
+    assert (await plugin.webui_shop("10001"))["rows"] == []
+
+
+@pytest.mark.parametrize("source", ["relayed", "private", "non_qq", "wrong_actor", "unsupported_adapter"])
+@pytest.mark.asyncio
+async def test_qq_group_manager_is_not_resolved_from_other_sources(plugin: PluginHarness, source: str) -> None:
+    await plugin.webui_grant("10001", "manual-admin")
+    await plugin.webui_qq_admin_management("10001", "allow")
+    command = _qq_group_command()
+    message = command["message"]
+    info = message["message_info"]
+    metadata = info["additional_config"]
+    if source == "relayed":
+        metadata["relayed_by_plugin"] = "relay"
+    elif source == "private":
+        metadata["napcat_message_type"] = "private"
+    elif source == "non_qq":
+        command["platform"] = message["platform"] = "other"
+    elif source == "wrong_actor":
+        info["user_info"]["user_id"] = "20003"
+    else:
+        metadata["client_type"] = "unknown"
+
+    result = await plugin.handle_admin_group_add_item(**command, matched_groups={"name": "面包", "price": "5"})
+    assert result == (False, "非管理员", True)
+    assert plugin.ctx.api.calls == []
+
+
+@pytest.mark.parametrize("manual_admin", [True, False])
+@pytest.mark.asyncio
+async def test_group_feed_management_does_not_grant_global_or_cross_group_control(
+    plugin: PluginHarness, manual_admin: bool
+) -> None:
+    await plugin.webui_grant("10001", "20002" if manual_admin else "manual-admin")
+    await plugin.webui_qq_admin_management("10001", "allow")
+    await plugin.webui_add_item("面包", 5, 7)
+    plugin.ctx.api.member = {"group_id": 10001, "user_id": 20002, "role": "owner"}
+    command = _qq_group_command()
+    forbidden = (False, "非管理员", True)
+    assert await plugin.handle_admin_modify_satiety(
+        **command, matched_groups={"scope": "全局", "item_name": "面包", "satiety": "12"},
+    ) == forbidden
+    assert (await plugin.webui_shop())["rows"][0]["bonus"] == 7
+    for handler, arguments in (
+        (plugin.handle_admin_points, {"target_user": "30003", "amount": "7"}),
+        (plugin.handle_admin_attr, {"attr_key": "satiety", "attr_value": "65"}),
+        (plugin.handle_admin_reset_sign, {"target_user": "30003"}),
+    ):
+        assert await handler(**command, matched_groups={"target_group": "10002", **arguments}) == forbidden
+    assert await plugin.db.get_group_admins("10002") == []
+    assert (await plugin.webui_member("30003", "10002"))["member"] is None
+    if not manual_admin:
+        authorization = {"group_id": "10001", "target_user": "manual-admin"}
+        assert await plugin.handle_admin_grant(**command, matched_groups=authorization) == forbidden
+        assert await plugin.handle_admin_revoke(**command, matched_groups=authorization) == forbidden
+        assert await plugin.handle_admin_list_groups(**command) == forbidden
+        assert await plugin.handle_admin_points(
+            user_id="20002", platform="qq", matched_groups={"target_group": "10001", "target_user": "30003", "amount": "7"},
+        ) == forbidden
+    assert plugin.ctx.api.calls == []
+
+
+@pytest.mark.asyncio
+async def test_qq_group_management_setting_is_opt_in_and_persists(plugin: PluginHarness) -> None:
+    command = _qq_group_command()
+    arguments = {"name": "面包", "price": "5"}
+    plugin.ctx.api.member = {"group_id": 10001, "user_id": 20002, "role": "owner"}
+    assert "error" in await plugin.webui_qq_admin_management("10001", "allow")
+    assert await plugin.db.list_groups() == []
+    assert "message" in await plugin.webui_grant("10001", "manual-admin")
+    assert not await plugin.db.qq_admin_management_enabled("10001")
+    assert await plugin.handle_admin_group_add_item(**command, matched_groups=arguments) == (False, "非管理员", True)
+    assert plugin.ctx.api.calls == []
+
+    assert "message" in await plugin.webui_qq_admin_management("10001", "allow")
+    plugin.db.close()
+    plugin.db.open()
+    info = await plugin.webui_info()
+    authorized = next(group for group in info["groups"] if group["id"] == "10001")
+    assert authorized["qq_admin_management"] is True
+    assert authorized["qq_admin_management_override"] is True
+
+    assert "message" in await plugin.webui_qq_admin_management("10001", "deny")
+    assert await plugin.handle_admin_group_add_item(**command, matched_groups=arguments) == (False, "非管理员", True)
+    assert (await plugin.handle_admin_group_add_item(user_id="manual-admin", group_id="10001", matched_groups=arguments))[0]
+    assert plugin.ctx.api.calls == []
+
+
+@pytest.mark.asyncio
+async def test_qq_group_management_default_only_applies_to_active_inheriting_groups(plugin: PluginHarness) -> None:
+    group_id = "10001"
+    command = _qq_group_command()
+    plugin.ctx.api.member = {"group_id": 10001, "user_id": 20002, "role": "owner"}
+    group_points = {"target_user": "30003", "amount": "7"}
+    forbidden = (False, "非管理员", True)
+    updated = plugin.config.model_copy(deep=True)
+    updated.filter.qq_admin_management = True
+    await plugin.db.reload_config(updated)
+    await plugin.db.set_satiety(50, group_id)
+
+    assert await plugin.handle_admin_points(**command, matched_groups=group_points) == forbidden
+    assert plugin.ctx.api.calls == []
+    assert "message" in await plugin.webui_grant(group_id, "manual-admin")
+    assert (await plugin.handle_admin_points(**command, matched_groups=group_points))[0]
+    info = await plugin.webui_info()
+    assert info["qq_admin_management_default"] is True
+    authorized = next(group for group in info["groups"] if group["id"] == group_id)
+    assert authorized["qq_admin_management"] is True
+    assert authorized["qq_admin_management_override"] is None
+
+    assert "error" in await plugin.webui_qq_admin_management(group_id, "invalid")
+    assert "message" in await plugin.webui_qq_admin_management(group_id, "deny")
+    plugin.db.close()
+    plugin.db.open()
+    assert await plugin.handle_admin_points(**command, matched_groups=group_points) == forbidden
+    assert len(plugin.ctx.api.calls) == 1
+
+    assert "message" in await plugin.webui_qq_admin_management(group_id, "inherit")
+    assert "message" in await plugin.webui_group_authorization(group_id, True)
+    assert not await plugin.db.qq_admin_management_enabled(group_id)
+    assert await plugin.handle_admin_points(**command, matched_groups=group_points) == (True, None, True)
+    assert len(plugin.ctx.api.calls) == 1
+    assert "message" in await plugin.webui_group_authorization(group_id, False)
+    assert (await plugin.handle_admin_points(**command, matched_groups=group_points))[0]
+
+    await plugin.db.reload_config(plugin.config)
+    assert await plugin.handle_admin_points(**command, matched_groups=group_points) == forbidden
+    assert len(plugin.ctx.api.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_legacy_qq_group_management_preserves_opt_ins(plugin: PluginHarness) -> None:
+    for group_id in ("10001", "10002"):
+        assert "message" in await plugin.webui_grant(group_id, "manual-admin")
+    await plugin.db.execute_commit("ALTER TABLE feed_groups ADD COLUMN qq_admin_management INTEGER NOT NULL DEFAULT 0")
+    await plugin.db.execute_commit("UPDATE feed_groups SET qq_admin_management = 1 WHERE group_id = '10001'")
+    await plugin.db.execute_commit("ALTER TABLE feed_groups DROP COLUMN qq_admin_management_override")
+    plugin.db.close()
+    plugin.db.open()
+
+    assert await plugin.db.list_groups() == [
+        ("10001", True, False, ["manual-admin"], True),
+        ("10002", True, False, ["manual-admin"], None),
+    ]
+    assert await plugin.db.qq_admin_management_enabled("10001")
+    assert not await plugin.db.qq_admin_management_enabled("10002")
+
+    assert "message" in await plugin.webui_qq_admin_management("10001", "deny")
+    plugin.db.close()
+    plugin.db.open()
+    assert not await plugin.db.qq_admin_management_enabled("10001")
