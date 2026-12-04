@@ -10,17 +10,19 @@ from typing import Any
 import asyncio
 
 from maibot_sdk import MaiBotPlugin
+from tomlkit.exceptions import TOMLKitError
 
-from .commands_admin import AdminCommandsMixin
 from .commands_user import UserCommandsMixin
 from .config import FeedBotConfig
+from .config_file import FeedConfigFile
 from .db import AsyncDatabase
 from .loops import LoopTasksMixin
 from .utils import DATA_DIR
+from .webui_api import FeedWebUIMixin
 
 
 class FeedBotPlugin(
-    MaiBotPlugin, UserCommandsMixin, AdminCommandsMixin, LoopTasksMixin
+    MaiBotPlugin, UserCommandsMixin, FeedWebUIMixin, LoopTasksMixin
 ):
     """投喂插件：签到积分+商店道具+投喂Bot+定时求投喂。"""
 
@@ -29,6 +31,7 @@ class FeedBotPlugin(
     def __init__(self) -> None:
         super().__init__()
         self.db = AsyncDatabase()
+        self.config_file = FeedConfigFile()
         self._running: bool = False
         self._decay_task: asyncio.Task | None = None  # type: ignore[type-arg]
         self._seek_feed_task: asyncio.Task | None = None  # type: ignore[type-arg]
@@ -40,6 +43,8 @@ class FeedBotPlugin(
         """插件加载时初始化数据目录和数据库。"""
         import os
         os.makedirs(DATA_DIR, exist_ok=True)
+
+        await self._localize_config_file()
 
         # 配置在 on_load 时才可用，此时传给 db
         self.db.config = self.config
@@ -54,6 +59,12 @@ class FeedBotPlugin(
         self._seek_feed_task = asyncio.create_task(self._seek_feed_loop())
 
         self.ctx.logger.info("投喂插件已加载")
+
+    async def _localize_config_file(self) -> None:
+        try:
+            await asyncio.to_thread(self.config_file.localize)
+        except (OSError, ValueError, TOMLKitError) as error:
+            self.ctx.logger.warning("无法写入投喂配置的中文说明：%s", error)
 
     async def _cancel_tasks(self) -> None:
         """取消并等待后台任务结束。"""
@@ -87,6 +98,7 @@ class FeedBotPlugin(
         if scope != "self":
             return
 
+        self.db.config = self.config
         # 配置只初始化新增群，不能覆盖数据库中的运行时授权
         await self.db.initialize_group_admins_from_config(self.config)
         self._enabled_groups = await self.db.get_enabled_group_ids()
@@ -98,6 +110,7 @@ class FeedBotPlugin(
         if self._running and self.db.is_open:
             self._decay_task = asyncio.create_task(self._attr_decay_loop())
             self._seek_feed_task = asyncio.create_task(self._seek_feed_loop())
+        await self._localize_config_file()
 
 
 # ---------------------------------------------------------------------------

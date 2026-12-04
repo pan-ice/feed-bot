@@ -1,0 +1,780 @@
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; font: 14px/1.6 system-ui, sans-serif; }
+  main { max-width: 1180px; margin: auto; padding: clamp(16px, 3vw, 36px); }
+  fieldset { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: clamp(26px, 4vw, 36px); line-height: 1.15; }
+  h2 { font-size: 19px; line-height: 1.3; }
+  h3 { font-size: 15px; }
+  button, input, select, textarea { font: inherit; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {
+    box-shadow: 0 0 0 2px var(--maibot-primary, #4268cb);
+  }
+  .stack { display: grid; gap: 16px; }
+  .compact { display: grid; gap: 8px; }
+  .top, .row, .pager { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .top, .pager { justify-content: space-between; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 16px; }
+  .fields, .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 12px; }
+  label:not(.row) { display: grid; gap: 4px; min-width: 0; }
+  label > input:not([type=checkbox]), label > select, label > textarea { width: 100%; min-width: 0; }
+  .scope label { flex: 1 1 215px; max-width: 440px; }
+  .status { position: sticky; bottom: 8px; padding: 4px 10px; min-height: 1.6em; overflow-wrap: anywhere; background: var(--maibot-background, Canvas); }
+  .status[data-kind=error] { border-inline-start: 3px solid var(--maibot-danger, #cf3e45); padding-inline-start: 10px; }
+  .nav { padding-block: 0 12px; border-bottom: 1px solid var(--maibot-border, #8886); }
+  .big { font-size: 30px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .table-scroll { overflow-x: auto; }
+  .maibot-table th { font-weight: 600; }
+  .maibot-table td { max-width: 32ch; overflow-wrap: anywhere; vertical-align: top; }
+  .maibot-table td:last-child { max-width: 44ch; }
+  .muted { color: var(--maibot-muted, #667085); }
+  .mono { font-family: var(--maibot-font-mono, monospace); }
+  .ticker { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .stock-form { min-width: 200px; }
+  .stock-form input { width: 85px; }
+  .right { margin-inline-start: auto; }
+  .note { padding: 9px 12px; background: var(--maibot-soft, #8881); border-radius: var(--maibot-radius, 8px); }
+  pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+  meter { width: 100%; height: 12px; }
+  summary { cursor: pointer; font-weight: 600; }
+  details[open] > summary { margin-bottom: 12px; }
+  .asset { font-size: 17px; }
+  .setting-list { width: 100%; resize: vertical; }
+  .edit-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px; }
+  .group-editor { grid-template-columns: minmax(0, .9fr) minmax(0, 1.4fr) auto; align-items: end; }
+  @media (max-width: 620px) {
+    main { padding: 14px; }
+    .nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .top .right { margin-inline-start: 0; }
+    .group-editor { grid-template-columns: 1fr; }
+  }
+</style>
+
+<main class="stack">
+  <fieldset id="workspace" class="stack" disabled>
+    <header class="top">
+      <div class="compact">
+        <span class="muted">MaiBot / 投喂插件</span>
+        <h1>投喂管理</h1>
+        <p class="muted">管理群饱食度、商店和签到；群友仍在 QQ 里玩。</p>
+      </div>
+      <button class="maibot-button right" type="button" id="refresh">刷新数据</button>
+    </header>
+
+    <div class="maibot-card scope row" id="scope-card">
+      <label>当前会话
+        <select class="maibot-select" id="group"><option value="">私聊记录 / 不选群</option></select>
+      </label>
+      <span class="maibot-badge" id="scope-state">正在加载</span>
+    </div>
+
+    <nav class="nav row" aria-label="投喂管理分区">
+      <button class="maibot-button" type="button" data-tab="overview" aria-controls="tab-overview" aria-pressed="true">群总览</button>
+      <button class="maibot-button" type="button" data-tab="shop" aria-controls="tab-shop" aria-pressed="false">商店</button>
+      <button class="maibot-button" type="button" data-tab="members" aria-controls="tab-members" aria-pressed="false">成员</button>
+      <button class="maibot-button" type="button" data-tab="settings" aria-controls="tab-settings" aria-pressed="false">权限和规则</button>
+      <button class="maibot-button" type="button" data-tab="basic" aria-controls="tab-basic" aria-pressed="false">基础配置</button>
+    </nav>
+
+    <section id="tab-overview" class="stack" aria-label="群总览">
+      <p class="maibot-card muted" id="overview-empty">选择一个群查看饱食度、求投喂状态、排行榜与记录。</p>
+      <div class="stack" id="overview-content" hidden>
+        <div class="grid">
+          <section class="maibot-card compact">
+            <h2>当前饱食度</h2>
+            <strong class="big maibot-number" id="satiety-value">—</strong>
+            <meter id="satiety-meter" min="0" max="100" value="0" aria-label="饱食度"></meter>
+            <form class="row" id="satiety-form">
+              <label>设为（0–100） <input class="maibot-input" name="value" type="number" min="0" max="100" step="any" required></label>
+              <button class="maibot-button" type="submit">保存饱食度</button>
+            </form>
+          </section>
+          <section class="maibot-card compact">
+            <h2>定时求投喂</h2>
+            <div id="reminders" class="compact"></div>
+            <p class="muted">按插件现有配置运行；查看网页不会发送群消息。</p>
+          </section>
+        </div>
+        <div class="grid">
+          <section class="maibot-card compact"><h2>积分排行</h2><div id="points-rank"></div></section>
+          <section class="maibot-card compact"><h2>投喂排行</h2><div id="feed-rank"></div></section>
+        </div>
+        <section class="maibot-card compact"><h2>本群投喂记录</h2><div id="group-history"></div></section>
+      </div>
+    </section>
+
+    <section id="tab-shop" class="stack" aria-label="商店" hidden>
+      <section class="maibot-card stack">
+        <div class="top">
+          <h2 id="shop-title">全局商店</h2>
+          <div class="row">
+            <select class="maibot-select" aria-label="商店范围" id="shop-scope">
+              <option value="global">全局商品</option><option value="group">当前群商品</option>
+            </select>
+            <label class="row"><input id="shop-archived" type="checkbox"> 显示已下架</label>
+          </div>
+        </div>
+        <p class="muted">群聊购买时同名商品优先使用群内道具；下架不清除已购买的库存。</p>
+        <div id="shop-items"></div>
+      </section>
+      <details class="maibot-card" id="item-details">
+        <summary id="item-add-title">上架到全局商店</summary>
+        <form id="item-form" class="compact">
+          <div class="fields">
+            <label>道具名 <input class="maibot-input" name="name" maxlength="128" required></label>
+            <label>价格（积分） <input class="maibot-input" name="price" type="number" min="0" max="9007199254740991" step="1" required></label>
+            <label>每件饱食度增减 <input class="maibot-input" name="bonus" type="number" step="any" value="5" required></label>
+            <label>Emoji（可选） <input class="maibot-input" name="emoji" maxlength="32" placeholder="🍞"></label>
+          </div>
+          <label>说明（可选） <textarea class="maibot-input" name="description" rows="2" maxlength="1000"></textarea></label>
+          <div><button class="maibot-button maibot-button-primary" type="submit">确认上架</button></div>
+        </form>
+      </details>
+    </section>
+
+    <section id="tab-members" class="stack" aria-label="成员" hidden>
+      <section class="maibot-card stack">
+        <h2>查询成员</h2>
+        <form class="row" id="member-search">
+          <label>成员 QQ 号 <input class="maibot-input" name="user_id" id="member-id" inputmode="numeric" maxlength="128" required></label>
+          <button class="maibot-button maibot-button-primary" type="submit">查询</button>
+        </form>
+        <p class="muted">通过上方的会话选择切换群聊或私聊数据。积分、签到和背包按会话隔离。</p>
+      </section>
+      <div id="member-content" class="stack" hidden>
+        <section class="maibot-card stack">
+          <h2 id="member-title">成员</h2>
+          <div id="member-metrics"></div>
+          <div class="compact" id="member-actions" hidden>
+            <form class="row" id="points-form">
+              <label>积分增减（可填负数） <input class="maibot-input" name="amount" type="number" step="1" min="-9007199254740991" max="9007199254740991" required></label>
+              <button class="maibot-button" type="submit">调整积分</button>
+              <button class="maibot-button maibot-button-danger" type="button" id="reset-sign">重置签到</button>
+            </form>
+          </div>
+        </section>
+        <section class="maibot-card compact" id="member-bag-section"><h2>背包</h2><div id="member-bag"></div></section>
+        <section class="maibot-card compact" id="member-history-section"><h2>成员投喂记录</h2><div id="member-history"></div></section>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="stack" aria-label="权限和规则" hidden>
+      <div class="grid">
+        <section class="maibot-card stack">
+          <h2>授权群与管理员</h2>
+          <p class="muted">首次授权会启用该群；撤销最后一位群管理员也不会停用群投喂。</p>
+          <form class="compact" id="auth-form">
+            <div class="fields">
+              <label>目标群号 <input class="maibot-input" name="group_id" id="auth-group" inputmode="numeric" maxlength="128" required></label>
+              <label>管理员 QQ 号 <input class="maibot-input" name="user_id" inputmode="numeric" maxlength="128" required></label>
+            </div>
+            <div class="row">
+              <button class="maibot-button maibot-button-primary" name="operation" value="grant" type="submit">授权</button>
+              <button class="maibot-button maibot-button-danger" name="operation" value="revoke" type="submit">取消授权</button>
+            </div>
+          </form>
+          <div id="group-access"></div>
+          <p class="muted" id="bot-admins"></p>
+        </section>
+        <section class="maibot-card stack">
+          <h2>全局签到规则</h2>
+          <p class="muted" id="sign-summary"></p>
+          <p class="note muted">基础积分与连续签到奖励可在「基础配置」中编辑，保存时同步写入配置文件。</p>
+          <div><button class="maibot-button" type="button" id="open-basic">打开基础配置</button></div>
+        </section>
+      </div>
+      <div class="grid">
+        <section class="maibot-card compact"><h2>群友指令</h2><pre id="rules"></pre></section>
+        <section class="maibot-card stack">
+          <h2>生成 QQ 指令</h2>
+          <p class="muted">复制后到选定群或私聊，用你自己的 QQ 身份发送。网页不会替成员执行。</p>
+          <form id="command-form" class="compact">
+            <label>操作
+              <select class="maibot-select" name="operation" id="command-operation">
+                <option value="签到">签到</option><option value="购买">批量购买</option><option value="投喂">批量投喂（仅群聊）</option>
+              </select>
+            </label>
+            <div class="fields" id="command-item" hidden>
+              <label>道具名 <input class="maibot-input" name="name" maxlength="4000"></label>
+              <label>数量 <input class="maibot-input" name="quantity" type="number" min="1" max="99" step="1" value="1"></label>
+            </div>
+            <div><button class="maibot-button" type="submit">选择指令文本</button></div>
+            <label>请复制 <input class="maibot-input mono" id="command-text" value="/签到" readonly></label>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <section id="tab-basic" class="stack" aria-label="基础配置" hidden>
+      <div class="compact">
+        <h2>基础配置</h2>
+        <p class="muted">直接读取本插件的 <code>config.toml</code>，只保存改动过的设置。保存后由 MaiBot 热重载。</p>
+      </div>
+      <form class="stack" id="basic-form" novalidate hidden>
+        <div class="grid">
+          <section class="maibot-card stack">
+            <h2>插件与管理员</h2>
+            <label class="row"><input type="checkbox" data-setting="plugin.enabled"> 启用投喂插件</label>
+            <p class="muted">停用后该页面会下线，可在 MaiBot 插件管理重新启用。</p>
+            <label>机器人管理员 QQ 号
+              <textarea class="maibot-input" id="basic-admins" rows="3" spellcheck="false"></textarea>
+            </label>
+            <p class="muted">每行一个，也可用逗号分隔。只影响 QQ 中的机器人管理员权限。</p>
+            <p class="muted" id="basic-version"></p>
+          </section>
+          <section class="maibot-card stack">
+            <h2>签到积分</h2>
+            <div class="fields">
+              <label>默认基础积分 <input class="maibot-input" type="number" min="0" max="1000000" step="1" data-setting="sign.base_points" required></label>
+              <label>连续签到每日递增 <input class="maibot-input" type="number" min="0" max="9007199254740991" step="1" data-setting="sign.consecutive_bonus" required></label>
+              <label>连续签到奖励上限 <input class="maibot-input" type="number" min="0" max="9007199254740991" step="1" data-setting="sign.max_consecutive_bonus" required></label>
+            </div>
+            <p class="muted">每次签到获得基础积分，再加上达到上限前的连续签到奖励。</p>
+            <div class="note compact" id="basic-override" hidden>
+              <p id="basic-override-message"></p>
+              <label class="row"><input type="checkbox" id="apply-sign-default"> 取消覆写，改用上面的默认基础积分</label>
+            </div>
+          </section>
+        </div>
+        <section class="maibot-card stack">
+          <h2>饱食度与求投喂</h2>
+          <div class="fields">
+            <label>初始饱食度 <input class="maibot-input" type="number" min="0" max="100" step="any" data-setting="bot_attr.initial_satiety" required></label>
+            <label>每小时衰减量 <input class="maibot-input" type="number" min="0" step="any" data-setting="bot_attr.satiety_decay_rate" required></label>
+            <label>求投喂阈值 <input class="maibot-input" type="number" min="0" max="100" step="any" data-setting="bot_attr.seek_feed_threshold" required></label>
+            <label>求投喂冷却时间（秒） <input class="maibot-input" type="number" min="0" step="any" data-setting="bot_attr.seek_feed_cooldown" required></label>
+            <label>求投喂安静时段 <input class="maibot-input" maxlength="64" placeholder="23:00-08:00" data-setting="bot_attr.quiet_hours"></label>
+          </div>
+          <p class="muted">初始值不改动已有群的饱食度。安静时段使用宿主时间，可跨午夜，留空不限。</p>
+          <div class="compact">
+            <h3>求投喂文案</h3>
+            <div class="compact" id="basic-messages" aria-label="求投喂文案列表"></div>
+            <div><button class="maibot-button" type="button" id="add-message">添加文案</button></div>
+          </div>
+        </section>
+        <section class="maibot-card stack">
+          <h2>模型回复</h2>
+          <label class="row"><input type="checkbox" data-setting="llm.enabled"> 用模型生成投喂回复和求投喂消息</label>
+          <div class="fields">
+            <label>模型任务名 <input class="maibot-input" maxlength="128" placeholder="replyer" data-setting="llm.model"></label>
+            <label>生成温度 <input class="maibot-input" type="number" min="0" max="2" step="any" data-setting="llm.temperature" required></label>
+            <label>最大词元数 <input class="maibot-input" type="number" min="1" max="9007199254740991" step="1" data-setting="llm.max_tokens" required></label>
+          </div>
+          <label>固定投喂回复 <textarea class="maibot-input" maxlength="4000" rows="2" data-setting="llm.fallback_reply"></textarea></label>
+          <p class="muted">未开启模型或生成失败时，投喂使用固定回复。</p>
+        </section>
+        <section class="maibot-card stack">
+          <h2>群授权初始化</h2>
+          <p class="muted">只在首次启用对应群时使用。已有群的管理员请在「权限和规则」中维护。</p>
+          <div class="compact" id="basic-groups" aria-label="首次授权的群列表"></div>
+          <div><button class="maibot-button" type="button" id="add-group">添加初始授权群</button></div>
+        </section>
+        <div class="row"><button class="maibot-button maibot-button-primary" id="save-basic" type="submit">保存基础配置</button></div>
+      </form>
+    </section>
+  </fieldset>
+  <p class="status muted" id="status" role="status" aria-live="polite">正在连接 MaiBot…</p>
+</main>
+
+<script>
+  const byId = (id) => document.getElementById(id);
+  const workspace = byId('workspace');
+  const state = {
+    info: null, refreshInfo: false, basic: null, tab: 'overview', group: '', member: '', busy: false,
+    pages: { groupHistory: 0, shop: 0, bag: 0, memberHistory: 0 },
+  };
+  const numberFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 });
+  const timeFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+  const number = (value) => numberFormat.format(value);
+  const signed = (value) => `${value > 0 ? '+' : ''}${number(value)}`;
+  const time = (value) => value > 0 ? timeFormat.format(value * 1000) : '—';
+  const itemLabel = (item) => `${item.emoji ? `${item.emoji} ` : ''}${item.name}`;
+  const person = (name, id) => name && name !== id ? `${name} · ${id}` : id;
+  const formText = (form, name) => form.elements.namedItem(name).value.trim();
+  const formNumber = (form, name) => form.elements.namedItem(name).valueAsNumber;
+  const currentGroup = () => state.info.groups.find((group) => group.id === state.group);
+  const shopGroup = () => byId('shop-scope').value === 'group' ? state.group : '';
+  const groupLabel = (group) => group.name ? `${group.name}（${group.id}）` : `群 ${group.id}`;
+
+  function element(tag, text, className) {
+    const result = document.createElement(tag);
+    if (text !== undefined) result.textContent = text;
+    if (className) result.className = className;
+    return result;
+  }
+
+  function button(text, listener, danger = false) {
+    const result = element('button', text, `maibot-button${danger ? ' maibot-button-danger' : ''}`);
+    result.type = 'button';
+    result.addEventListener('click', listener);
+    return result;
+  }
+
+  function table(headers, rows, empty) {
+    if (!rows.length) return element('p', empty, 'muted');
+    const scroll = element('div', undefined, 'table-scroll');
+    const result = element('table', undefined, 'maibot-table');
+    const head = result.createTHead().insertRow();
+    for (const title of headers) {
+      const heading = element('th', title);
+      heading.scope = 'col';
+      head.append(heading);
+    }
+    const body = result.createTBody();
+    for (const record of rows) {
+      const row = body.insertRow();
+      for (const value of record) {
+        const cell = row.insertCell();
+        if (value instanceof Node) cell.append(value);
+        else cell.textContent = value;
+      }
+    }
+    scroll.append(result);
+    return scroll;
+  }
+
+  function showTable(id, headers, rows, empty, pageKey, more) {
+    const destination = byId(id);
+    destination.replaceChildren(table(headers, rows, empty));
+    if (!pageKey) return;
+    const page = state.pages[pageKey];
+    if (!page && !more) return;
+    const go = (target) => run(async () => {
+      state.pages[pageKey] = target;
+      try {
+        await loadTab();
+      } catch (error) {
+        state.pages[pageKey] = page;
+        throw error;
+      }
+    });
+    const previous = button('上一页', () => go(page - 1));
+    const next = button('下一页', () => go(page + 1));
+    previous.disabled = page === 0;
+    next.disabled = !more || page >= 100000;
+    const controls = element('div', undefined, 'pager');
+    controls.append(previous, element('span', `第 ${page + 1} 页`, 'muted'), next);
+    destination.append(controls);
+  }
+
+  function status(message, kind = '') {
+    const node = byId('status');
+    node.textContent = message;
+    node.dataset.kind = kind;
+  }
+
+  async function run(operation) {
+    if (state.busy) return;
+    state.busy = true;
+    workspace.disabled = true;
+    workspace.setAttribute('aria-busy', 'true');
+    status('正在处理…');
+    try {
+      const message = await operation();
+      status(message ?? '');
+    } catch (error) {
+      status(error.message, 'error');
+    } finally {
+      workspace.disabled = false;
+      workspace.removeAttribute('aria-busy');
+      state.busy = false;
+    }
+  }
+
+  async function query(name, args) {
+    const result = await maibot.query(name, args);
+    if (result.error) throw new Error(result.error);
+    return result;
+  }
+
+  function save(name, args, afterSave = loadTab, afterConfirmation) {
+    return run(async () => {
+      let result;
+      try {
+        result = await maibot.action(name, args);
+      } catch (error) {
+        if (error.message === 'Action cancelled') return '已取消，未修改数据。';
+        throw new Error(`提交未确认，请先刷新核对：${error.message}`);
+      }
+      if (result.error) throw new Error(result.error);
+      afterConfirmation?.();
+      try {
+        await afterSave();
+      } catch (error) {
+        throw new Error(`${result.message}；刷新失败：${error.message}`);
+      }
+      return result.message;
+    });
+  }
+
+  function showTab(tab) {
+    state.tab = tab;
+    byId('scope-card').hidden = tab === 'basic';
+    for (const control of document.querySelectorAll('[data-tab]')) {
+      const active = control.dataset.tab === tab;
+      control.setAttribute('aria-pressed', String(active));
+      byId(control.getAttribute('aria-controls')).hidden = !active;
+    }
+  }
+
+  function showScope() {
+    const group = currentGroup();
+    byId('scope-state').textContent = group ? (group.enabled ? '已授权，可投喂' : '未授权，群指令未启用') : '私聊 / 通用设置';
+    byId('shop-scope').options[1].disabled = !group;
+    if (!group) byId('shop-scope').value = 'global';
+    byId('auth-group').value = state.group;
+    byId('command-operation').options[2].disabled = !group;
+    if (!group && byId('command-operation').value === '投喂') byId('command-operation').value = '签到';
+    showCommand(false);
+  }
+
+  async function refresh() {
+    if (state.tab === 'basic') return loadBasicSettings();
+    const firstLoad = !state.info;
+    const info = await query('info');
+    state.info = info;
+    state.refreshInfo = false;
+    if (firstLoad) state.group = info.groups[0]?.id ?? '';
+    if (state.group && !currentGroup()) state.group = '';
+    const select = byId('group');
+    select.replaceChildren(new Option('私聊记录 / 不选群', ''));
+    for (const group of info.groups) select.add(new Option(groupLabel(group), group.id));
+    select.value = state.group;
+    byId('sign-summary').textContent = `当前生效的签到基础积分：${number(info.sign_base)}。`;
+    byId('rules').textContent = info.rules;
+    byId('command-form').elements.namedItem('quantity').max = info.max_quantity;
+    byId('bot-admins').textContent = `Bot 管理员：${info.bot_admins.join('、') || '未配置'}`;
+    showTable('group-access', ['已启用群', '群管理员'], info.groups.filter((group) => group.enabled).map((group) => [
+      groupLabel(group), group.admins.join('、') || '无',
+    ]), '没有已授权的群。');
+    showScope();
+    await loadTab();
+  }
+
+  function showHistory(id, history, pageKey, includeMember = false) {
+    const headers = ['时间', ...(includeMember ? ['成员'] : []), '道具', '数量', '回复'];
+    showTable(id, headers, history.rows.map((item) => [
+      time(item.time), ...(includeMember ? [person(item.nickname, item.user_id)] : []), itemLabel(item), number(item.quantity), item.reply || '—',
+    ]), '还没有投喂记录。', pageKey, history.more);
+  }
+
+  function showRanking(id, records, heading) {
+    showTable(id, ['排名', '成员', heading], records.map((record, index) => [
+      index + 1, button(person(record.name, record.id), () => {
+        byId('member-id').value = record.id;
+        selectMember(record.id);
+      }), number(record.value),
+    ]), '暂无排行。');
+  }
+
+  async function loadOverview() {
+    byId('overview-empty').hidden = Boolean(state.group);
+    byId('overview-content').hidden = true;
+    if (!state.group) return;
+    const result = await query('group', { group_id: state.group, history_page: state.pages.groupHistory });
+    const reminders = state.info.reminders;
+    const display = Math.round(result.satiety * 10) / 10;
+    byId('satiety-value').textContent = `${number(display)} / 100`;
+    byId('satiety-meter').value = result.satiety;
+    byId('satiety-form').elements.namedItem('value').value = display;
+    byId('reminders').replaceChildren(
+      element('p', currentGroup().enabled ? `低于 ${number(reminders.threshold)} 时检查求投喂` : '当前群未授权，不发送求投喂'),
+      element('p', `初始 ${number(reminders.initial)} · 每小时衰减 ${number(reminders.decay_per_hour)}`, 'muted'),
+      element('p', `冷却 ${number(reminders.cooldown_seconds / 60)} 分钟 · 安静时段 ${reminders.quiet_hours || '未设置'}（宿主时区）`, 'muted'),
+      element('p', `最近一次求投喂：${time(result.last_reminder)} · LLM ${reminders.llm ? `已启用（${reminders.model}）` : '未启用'}`, 'muted'),
+    );
+    showRanking('points-rank', result.points, '积分');
+    showRanking('feed-rank', result.feeds, '投喂次数');
+    showHistory('group-history', result.history, 'groupHistory', true);
+    byId('overview-content').hidden = false;
+  }
+
+  function itemActions(item, groupId) {
+    if (!item.on_sale) return '—';
+    const args = { item_id: item.id, name: item.name, group_id: groupId };
+    const form = element('form', undefined, 'row stock-form');
+    const input = element('input', undefined, 'maibot-input');
+    input.name = 'bonus';
+    input.type = 'number';
+    input.step = 'any';
+    input.value = item.bonus;
+    input.required = true;
+    input.setAttribute('aria-label', `${item.name} 饱食度增减`);
+    const submit = element('button', '保存饱食度', 'maibot-button');
+    submit.type = 'submit';
+    form.append(input, submit, button('下架', () => save('archive_item', args), true));
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (form.reportValidity()) save('item_bonus', { ...args, bonus: input.valueAsNumber });
+    });
+    return form;
+  }
+
+  async function loadShop() {
+    const groupId = shopGroup();
+    const title = groupId ? `${groupLabel(currentGroup())} · 群商店` : '全局商店';
+    byId('shop-title').textContent = title;
+    byId('item-add-title').textContent = `上架到${title}`;
+    byId('shop-items').replaceChildren();
+    const result = await query('shop', { group_id: groupId, page: state.pages.shop, show_archived: byId('shop-archived').checked });
+    showTable('shop-items', ['道具', '价格', '饱食度', '状态', '管理'], result.rows.map((item) => {
+      const details = element('div', undefined, 'compact');
+      details.append(element('strong', itemLabel(item), 'asset'));
+      if (item.category) details.append(element('span', item.category, 'maibot-badge'));
+      if (item.description) details.append(element('span', item.description, 'muted'));
+      if (item.hint) details.append(element('span', `回复提示：${item.hint}`, 'muted'));
+      if (item.on_sale) details.append(button('生成购买指令', () => prepareCommand('购买', item.name)));
+      return [details, number(item.price), signed(item.bonus), item.on_sale ? '在售' : '已下架', itemActions(item, groupId)];
+    }), '没有符合条件的道具。', 'shop', result.more);
+  }
+
+  function renderMemberMetrics(member) {
+    const metrics = byId('member-metrics');
+    if (!member) {
+      metrics.replaceChildren(element('p', '当前会话没有该成员的投喂数据。', 'muted'));
+      return;
+    }
+    const grid = element('div', undefined, 'metrics');
+    for (const [label, value] of [
+      ['积分', number(member.points)], ['累计签到', `${number(member.signs)} 天`],
+      ['连续签到', `${number(member.streak)} 天`], ['投喂次数', number(member.feeds)], ['最近签到', time(member.last_sign)],
+    ]) {
+      const metric = element('div', undefined, 'note compact');
+      metric.append(element('span', label, 'muted'), element('strong', value));
+      grid.append(metric);
+    }
+    metrics.replaceChildren(grid);
+  }
+
+  async function loadMember() {
+    byId('member-content').hidden = true;
+    if (!state.member) return;
+    const result = await query('member', {
+      user_id: state.member, group_id: state.group, bag_page: state.pages.bag, history_page: state.pages.memberHistory,
+    });
+    const context = state.group ? groupLabel(currentGroup()) : '私聊';
+    byId('member-title').textContent = `${person(result.member?.name, state.member)} · ${context}`;
+    renderMemberMetrics(result.member);
+    byId('member-actions').hidden = !state.group;
+    byId('reset-sign').disabled = !result.member;
+    byId('member-bag-section').hidden = !result.member;
+    byId('member-history-section').hidden = !result.member;
+    if (result.member) {
+      showTable('member-bag', ['道具', '库存', '饱食度', '商店状态', 'QQ 指令'], result.bag.rows.map((item) => [
+        itemLabel(item), number(item.quantity), signed(item.bonus), item.on_sale ? '在售' : '已下架',
+        state.group ? button('生成投喂指令', () => prepareCommand('投喂', item.name)) : '仅群聊可投喂',
+      ]), '背包暂时是空的。', 'bag', result.bag.more);
+      showHistory('member-history', result.history, 'memberHistory');
+    }
+    byId('member-content').hidden = false;
+  }
+
+  function addMessage(value = '') {
+    const row = element('div', undefined, 'edit-row');
+    const input = element('textarea', undefined, 'maibot-input setting-list');
+    input.rows = 2;
+    input.maxLength = 1000;
+    input.value = value;
+    input.setAttribute('aria-label', '求投喂文案');
+    row.append(input, button('移除', () => row.remove()));
+    byId('basic-messages').append(row);
+    return input;
+  }
+
+  function addGroup(entry = { group_id: '', admin_users: '' }) {
+    const row = element('div', undefined, 'edit-row group-editor');
+    for (const [field, title, length] of [['group_id', '群号', 128], ['admin_users', '初始管理员 QQ 号', 4000]]) {
+      const label = element('label', title);
+      const input = element('input', undefined, 'maibot-input');
+      input.name = field;
+      input.maxLength = length;
+      input.value = entry[field];
+      if (field === 'group_id') input.inputMode = 'numeric';
+      label.append(input);
+      row.append(label);
+    }
+    row.append(button('移除', () => row.remove()));
+    byId('basic-groups').append(row);
+    return row.querySelector('input');
+  }
+
+  function readBasicForm() {
+    const values = { plugin: {}, admin: {}, sign: {}, bot_attr: {}, llm: {}, filter: {} };
+    for (const input of byId('basic-form').querySelectorAll('[data-setting]')) {
+      const [section, key] = input.dataset.setting.split('.');
+      values[section][key] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
+    }
+    values.admin.admin_users = byId('basic-admins').value.split(/[\s,，|]+/).filter(Boolean);
+    values.bot_attr.seek_feed_messages = Array.from(byId('basic-messages').querySelectorAll('textarea'), (input) => input.value)
+      .filter((message) => message.trim());
+    values.filter.group_admins = Array.from(byId('basic-groups').children, (row) => ({
+      group_id: row.querySelector('[name=group_id]').value.trim(),
+      admin_users: row.querySelector('[name=admin_users]').value.trim(),
+    })).filter((group) => group.group_id || group.admin_users);
+    return values;
+  }
+
+  async function loadBasicSettings() {
+    const result = await query('settings');
+    const values = result.values;
+    for (const input of byId('basic-form').querySelectorAll('[data-setting]')) {
+      const [section, key] = input.dataset.setting.split('.');
+      if (input.type === 'checkbox') input.checked = values[section][key];
+      else input.value = values[section][key];
+    }
+    byId('basic-admins').value = values.admin.admin_users.join('\n');
+    byId('basic-version').textContent = `配置版本：${values.plugin.config_version}（自动管理）`;
+    byId('basic-messages').replaceChildren();
+    for (const message of values.bot_attr.seek_feed_messages) addMessage(message);
+    byId('basic-groups').replaceChildren();
+    for (const group of values.filter.group_admins) addGroup(group);
+    byId('basic-override').hidden = result.sign_override === null;
+    byId('basic-override-message').textContent = result.sign_override === null ? ''
+      : `当前 QQ 指令的覆写值是 ${number(result.sign_override)}。修改默认基础积分时会同时取消覆写；仅修改其他设置不会影响它。`;
+    byId('apply-sign-default').checked = false;
+    state.basic = { revision: result.revision, original: readBasicForm() };
+    byId('basic-form').hidden = false;
+  }
+
+  function saveBasicSettings(event) {
+    event.preventDefault();
+    if (!state.basic) return;
+    const values = readBasicForm();
+    const settings = {};
+    for (const [section, fields] of Object.entries(values)) {
+      for (const [key, value] of Object.entries(fields)) {
+        if (JSON.stringify(value) !== JSON.stringify(state.basic.original[section][key])) {
+          (settings[section] ??= {})[key] = value;
+        }
+      }
+    }
+    for (const input of byId('basic-form').querySelectorAll('[data-setting]')) {
+      const [section, key] = input.dataset.setting.split('.');
+      if (settings[section] && key in settings[section] && !input.reportValidity()) return;
+    }
+    const applySignDefault = byId('apply-sign-default').checked;
+    if (!Object.keys(settings).length && !applySignDefault) {
+      status('配置没有改动。');
+      return;
+    }
+    save('save_settings', { revision: state.basic.revision, settings, apply_sign_default: applySignDefault }, async () => {
+      state.refreshInfo = true;
+      if (settings.plugin?.enabled === false) byId('basic-form').hidden = true;
+      else await loadBasicSettings();
+    });
+  }
+
+  async function loadTab() {
+    if (state.tab === 'basic') {
+      if (!state.basic) await loadBasicSettings();
+      return;
+    }
+    if (!state.info || state.refreshInfo) return refresh();
+    if (state.tab === 'overview') await loadOverview();
+    if (state.tab === 'shop') await loadShop();
+    if (state.tab === 'members') await loadMember();
+  }
+
+  function selectMember(userId) {
+    state.member = userId;
+    state.pages.bag = state.pages.memberHistory = 0;
+    byId('points-form').reset();
+    showTab('members');
+    run(loadTab);
+  }
+
+  function showCommand(selectText) {
+    const form = byId('command-form');
+    const operation = formText(form, 'operation');
+    const hasItem = operation !== '签到';
+    const name = form.elements.namedItem('name');
+    const quantity = form.elements.namedItem('quantity');
+    byId('command-item').hidden = !hasItem;
+    name.required = quantity.required = hasItem;
+    const output = byId('command-text');
+    output.value = hasItem && name.value.trim() && quantity.validity.valid
+      ? `/${operation} ${name.value.trim()} x${quantity.valueAsNumber}`
+      : hasItem ? '' : '/签到';
+    if (selectText && output.value) {
+      output.focus();
+      output.select();
+    }
+  }
+
+  function prepareCommand(operation, name) {
+    const form = byId('command-form');
+    form.elements.namedItem('operation').value = operation;
+    form.elements.namedItem('name').value = name;
+    form.elements.namedItem('quantity').value = 1;
+    showTab('settings');
+    showCommand(true);
+  }
+
+  function onForm(id, handler) {
+    byId(id).addEventListener('submit', (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      if (form.reportValidity()) handler(form, event.submitter);
+    });
+  }
+
+  for (const control of document.querySelectorAll('[data-tab]')) {
+    control.addEventListener('click', () => {
+      showTab(control.dataset.tab);
+      run(loadTab);
+    });
+  }
+  byId('refresh').addEventListener('click', () => run(refresh));
+  byId('group').addEventListener('change', (event) => {
+    state.group = event.currentTarget.value;
+    state.pages.groupHistory = state.pages.shop = state.pages.bag = state.pages.memberHistory = 0;
+    byId('points-form').reset();
+    byId('item-form').reset();
+    showScope();
+    run(loadTab);
+  });
+  byId('shop-scope').addEventListener('change', () => {
+    state.pages.shop = 0;
+    byId('item-form').reset();
+    run(loadTab);
+  });
+  byId('shop-archived').addEventListener('change', () => {
+    state.pages.shop = 0;
+    run(loadTab);
+  });
+  byId('member-id').addEventListener('input', () => {
+    state.member = '';
+    byId('member-content').hidden = true;
+  });
+  onForm('member-search', (form) => selectMember(formText(form, 'user_id')));
+  onForm('satiety-form', (form) => save('satiety', { group_id: state.group, value: formNumber(form, 'value') }));
+  onForm('points-form', (form) => save('points', { user_id: state.member, group_id: state.group, amount: formNumber(form, 'amount') }, loadTab, () => form.reset()));
+  byId('reset-sign').addEventListener('click', () => save('reset_sign', { user_id: state.member, group_id: state.group }));
+  onForm('item-form', (form) => save('add_item', {
+    name: formText(form, 'name'), price: formNumber(form, 'price'), bonus: formNumber(form, 'bonus'),
+    group_id: shopGroup(), emoji: formText(form, 'emoji'), description: formText(form, 'description'),
+  }, loadTab, () => {
+    state.pages.shop = 0;
+    form.reset();
+    byId('item-details').open = false;
+  }));
+  byId('open-basic').addEventListener('click', () => {
+    showTab('basic');
+    run(loadTab);
+  });
+  byId('basic-form').addEventListener('submit', saveBasicSettings);
+  byId('add-message').addEventListener('click', () => addMessage().focus());
+  byId('add-group').addEventListener('click', () => addGroup().focus());
+  onForm('auth-form', (form, submitter) => {
+    if (!submitter) return;
+    save(submitter.value, { group_id: formText(form, 'group_id'), user_id: formText(form, 'user_id') }, refresh);
+  });
+  byId('command-form').addEventListener('input', () => showCommand(false));
+  onForm('command-form', () => showCommand(true));
+
+  document.body.classList.add('maibot-page');
+  if (window.maibot) maibot.ready.then(() => run(refresh));
+  else status('请从 MaiBot WebUI 打开此页面。', 'error');
+</script>

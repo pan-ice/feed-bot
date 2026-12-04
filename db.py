@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, List, Tuple
 
 import asyncio
 import logging
@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 
-from .config import FeedBotConfig
+from .config import FeedBotConfig, MAX_SIGN_BASE_POINTS
 from .utils import DB_PATH
 
 _GROUP_ENABLED_MIGRATION_KEY = "group_enabled_authorization_v1"
@@ -490,28 +490,16 @@ class AsyncDatabase:
         return user_id
 
     async def ensure_user(self, user_id: str, nickname: str, group_id: str = "") -> None:
-        """确保用户存在于数据库中。per_group 模式下按群隔离。"""
+        """按群隔离地创建成员，更新已有成员的非空昵称。"""
         uid = self.user_key(user_id, group_id)
-        row = await self.fetchone(
-            "SELECT 1 FROM users WHERE user_id = ?",
-            (uid,),
+        await self.execute_commit(
+            """
+            INSERT INTO users (user_id, nickname, created_at) VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET nickname = excluded.nickname
+            WHERE excluded.nickname != '' AND users.nickname != excluded.nickname
+            """,
+            (uid, nickname, time.time()),
         )
-        if row is None:
-            await self.execute_commit(
-                """
-                INSERT INTO users (user_id, nickname, points, total_sign_days,
-                                   consecutive_sign_days, last_sign_time,
-                                   total_feed_count, created_at)
-                VALUES (?, ?, 0, 0, 0, 0, 0, ?)
-                """,
-                (uid, nickname, time.time()),
-            )
-        elif nickname:
-            # 更新昵称
-            await self.execute_commit(
-                "UPDATE users SET nickname = ? WHERE user_id = ? AND nickname != ?",
-                (nickname, uid, nickname),
-            )
 
     # ---- 插件设置（键值存储） ----
 
@@ -531,6 +519,54 @@ class AsyncDatabase:
             """,
             (key, value),
         )
+
+    async def get_sign_points_override(self) -> int | None:
+        override = await self.get_setting("sign_base_points")
+        if override is None:
+            return None
+        try:
+            points = int(override)
+        except ValueError as error:
+            raise ValueError(f"数据库设置 sign_base_points 不是整数：{override!r}") from error
+        if not 0 <= points <= MAX_SIGN_BASE_POINTS:
+            raise ValueError(
+                f"数据库设置 sign_base_points 超出允许范围：{points}，应在 0-{MAX_SIGN_BASE_POINTS} 之间"
+            )
+        return points
+
+    async def resolve_sign_base_points(self, configured_points: int) -> int:
+        override = await self.get_sign_points_override()
+        return configured_points if override is None else override
+
+    async def set_sign_base_points(self, points: int) -> None:
+        if not 0 <= points <= MAX_SIGN_BASE_POINTS:
+            raise ValueError(f"签到基础积分必须在 0-{MAX_SIGN_BASE_POINTS:,} 之间")
+        await self.set_setting("sign_base_points", str(points))
+
+    async def clear_sign_points_override(self) -> None:
+        await self.execute_commit("DELETE FROM plugin_settings WHERE key = 'sign_base_points'")
+
+    async def adjust_user_points(self, user_id: str, group_id: str, amount: int) -> None:
+        def _adjust(cursor: sqlite3.Cursor) -> None:
+            cursor.execute(
+                """
+                INSERT INTO users (user_id, points, created_at) VALUES (?, MAX(0, ?), ?)
+                ON CONFLICT(user_id) DO UPDATE SET points = MAX(0, users.points + ?)
+                """,
+                (self.user_key(user_id, group_id), amount, time.time(), amount),
+            )
+
+        await self.run_in_transaction(_adjust)
+
+    async def reset_user_sign(self, user_id: str, group_id: str) -> bool:
+        rowcount = await self.execute_rowcount(
+            """
+            UPDATE users SET total_sign_days = 0, consecutive_sign_days = 0, last_sign_time = 0
+            WHERE user_id = ?
+            """,
+            (self.user_key(user_id, group_id),),
+        )
+        return rowcount > 0
 
     async def apply_satiety_decay_batch(self, decay_rate: float) -> None:
         """批量应用所有群的饱食度衰减（基于时间差），单条 SQL 高效完成。"""
@@ -559,8 +595,8 @@ class AsyncDatabase:
 
         await asyncio.to_thread(_do)
 
-    async def get_satiety(self, group_id: str, config: FeedBotConfig) -> float:
-        """获取群饱食度（含衰减补偿，但不写回数据库）。如果群未初始化则自动创建记录。"""
+    async def get_satiety(self, group_id: str, config: FeedBotConfig, *, initialize: bool = True) -> float:
+        """读取含衰减补偿的群饱食度；可选择是否初始化未记录的群。"""
         def _get_satiety_tx(cursor: Any) -> float:
             now = time.time()
             cursor.execute(
@@ -571,6 +607,8 @@ class AsyncDatabase:
             if row is None:
                 # 群未初始化饱食度，自动创建记录并写入初始值
                 initial = config.bot_attr.initial_satiety
+                if not initialize:
+                    return initial
                 cursor.execute(
                     """
                     INSERT INTO feed_groups (group_id, enabled, satiety, last_seek_feed_time, last_decay_time, created_at)
@@ -584,6 +622,8 @@ class AsyncDatabase:
             if satiety < 0:
                 # 群记录可能仅用于保存管理员，此时在同一事务内初始化饱食度，避免覆盖并发设置
                 initial = config.bot_attr.initial_satiety
+                if not initialize:
+                    return initial
                 cursor.execute(
                     "UPDATE feed_groups SET satiety = ?, last_decay_time = ? WHERE group_id = ?",
                     (initial, now, group_id),
@@ -613,6 +653,53 @@ class AsyncDatabase:
             """,
             (group_id, value, now, now, value, now),
         )
+
+    async def add_shop_item(
+        self, name: str, price: int, satiety_bonus: float, *, group_id: str = "",
+        emoji: str = "", description: str = "", created_by: str,
+    ) -> bool:
+        scope = "group" if group_id else "global"
+
+        def _add(cursor: sqlite3.Cursor) -> bool:
+            cursor.execute(
+                """
+                INSERT INTO shop_items (name, emoji, description, price, scope, group_id,
+                                        is_on_sale, satiety_bonus, created_by, created_at)
+                SELECT ?, ?, ?, ?, ?, ?, 1, ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM shop_items WHERE name = ? AND scope = ? AND group_id = ? AND is_on_sale = 1
+                )
+                """,
+                (name, emoji, description, price, scope, group_id, satiety_bonus, created_by, time.time(),
+                 name, scope, group_id),
+            )
+            return cursor.rowcount > 0
+
+        return await self.run_in_transaction(_add)
+
+    async def archive_shop_item(self, name: str, group_id: str = "", *, item_id: int | None = None) -> bool:
+        scope = "group" if group_id else "global"
+        rowcount = await self.execute_rowcount(
+            """
+            UPDATE shop_items SET is_on_sale = 0 WHERE name = ? AND scope = ? AND group_id = ?
+              AND (? IS NULL OR (item_id = ? AND is_on_sale = 1))
+            """,
+            (name, scope, group_id, item_id, item_id),
+        )
+        return rowcount > 0
+
+    async def set_item_satiety(
+        self, name: str, value: float, group_id: str = "", *, item_id: int | None = None,
+    ) -> bool:
+        scope = "group" if group_id else "global"
+        rowcount = await self.execute_rowcount(
+            """
+            UPDATE shop_items SET satiety_bonus = ? WHERE name = ? AND scope = ? AND group_id = ?
+              AND is_on_sale = 1 AND (? IS NULL OR item_id = ?)
+            """,
+            (value, name, scope, group_id, item_id, item_id),
+        )
+        return rowcount > 0
 
     async def find_shop_item(self, item_name: str, group_id: str) -> dict[str, Any] | None:
         """查找道具：优先本群专属，其次全局。"""
@@ -691,6 +778,12 @@ class AsyncDatabase:
         )
         return {str(row[0]) for row in rows}
 
+    async def list_groups(self) -> List[Tuple[str, bool, List[str]]]:
+        rows = await self.execute(
+            "SELECT group_id, enabled, group_admin_users FROM feed_groups WHERE group_id != '' ORDER BY group_id"
+        )
+        return [(group_id, bool(enabled), self._parse_admin_str(admins)) for group_id, enabled, admins in rows]
+
     async def set_group_admins(self, group_id: str, admins: list[str]) -> None:
         """设置群的管理员列表（覆盖写入）。若群记录不存在则创建。"""
         raw = self._serialize_admin_list(admins)
@@ -706,17 +799,38 @@ class AsyncDatabase:
 
     async def add_group_admin(self, group_id: str, user_id: str) -> None:
         """追加群管理员。若群记录不存在则创建。"""
-        admins = await self.get_group_admins(group_id)
-        if user_id not in admins:
-            admins.append(user_id)
-            await self.set_group_admins(group_id, admins)
+        await self._change_group_admin(group_id, user_id, grant=True)
 
-    async def remove_group_admin(self, group_id: str, user_id: str) -> None:
+    async def remove_group_admin(self, group_id: str, user_id: str) -> bool:
         """移除群管理员。"""
-        admins = await self.get_group_admins(group_id)
-        if user_id in admins:
+        return await self._change_group_admin(group_id, user_id, grant=False)
+
+    async def _change_group_admin(self, group_id: str, user_id: str, *, grant: bool) -> bool:
+        def _change(cursor: sqlite3.Cursor) -> bool:
+            cursor.execute("SELECT group_admin_users FROM feed_groups WHERE group_id = ?", (group_id,))
+            row = cursor.fetchone()
+            admins = self._parse_admin_str(row[0]) if row else []
+            if grant:
+                if user_id not in admins:
+                    admins.append(user_id)
+                cursor.execute(
+                    """
+                    INSERT INTO feed_groups (group_id, enabled, group_admin_users, created_at) VALUES (?, 1, ?, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET enabled = 1, group_admin_users = excluded.group_admin_users
+                    """,
+                    (group_id, self._serialize_admin_list(admins), time.time()),
+                )
+                return True
+            if user_id not in admins:
+                return False
             admins.remove(user_id)
-            await self.set_group_admins(group_id, admins)
+            cursor.execute(
+                "UPDATE feed_groups SET group_admin_users = ? WHERE group_id = ?",
+                (self._serialize_admin_list(admins), group_id),
+            )
+            return True
+
+        return await self.run_in_transaction(_change)
 
     async def initialize_group_admins_from_config(self, config: FeedBotConfig) -> None:
         """使用 config.toml 初始化数据库中尚不存在的授权群。

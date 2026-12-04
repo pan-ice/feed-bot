@@ -11,11 +11,30 @@ import time
 
 from maibot_sdk import Command
 
-from .config import FeedBotConfig, MAX_SIGN_BASE_POINTS
+from .config import FeedBotConfig
 from .db import AsyncDatabase, _Rollback
 from .utils import extract_nickname
 
 MAX_BATCH_QUANTITY = 99
+FEED_RULES_TEXT = f"""📖 投喂规则
+以下指令所有成员均可使用：
+
+通用指令：
+/签到 — 每日签到获取积分
+/积分 — 查看积分余额
+/商店 — 查看可购买道具
+/购买 <道具名> [x数量] — 购买道具，单次最多{MAX_BATCH_QUANTITY}个
+/背包 — 查看背包道具
+/投喂记录 — 查看投喂历史
+/投喂规则 — 查看本规则
+
+群聊指令：
+/积分排行 — 查看本群积分排行
+/投喂 <道具名> [x数量] — 投喂Bot，单次最多{MAX_BATCH_QUANTITY}个
+/饱食度 — 查看当前饱食度
+/投喂排行 — 查看本群投喂排行
+
+管理员另有 /投喂管理 系列指令，仅管理员可执行"""
 
 
 def parse_item_request(raw: str) -> tuple[str, int, str | None]:
@@ -85,22 +104,7 @@ class UserCommandsMixin:
         uid = self.db.user_key(user_id, group_id)
 
         # 签到基础积分：优先使用管理员通过 /投喂管理 签到积分 设置的值
-        sign_base_override = await self.db.get_setting("sign_base_points")
-        if sign_base_override is None:
-            sign_base = self.config.sign.base_points
-        else:
-            try:
-                sign_base = int(sign_base_override)
-            except ValueError as error:
-                raise ValueError(
-                    "数据库设置 sign_base_points 不是整数："
-                    f"{sign_base_override!r}"
-                ) from error
-        if sign_base_override is not None and not 0 <= sign_base <= MAX_SIGN_BASE_POINTS:
-            raise ValueError(
-                "数据库设置 sign_base_points 超出允许范围："
-                f"{sign_base}，应在 0-{MAX_SIGN_BASE_POINTS} 之间"
-            )
+        sign_base = await self.db.resolve_sign_base_points(self.config.sign.base_points)
 
         # 在事务中原子完成：读取签到状态 + 判断 + 更新，防止 TOCTOU
         def _sign_tx(cursor: Any) -> tuple[bool, int, int, int, int] | None:
@@ -843,27 +847,5 @@ class UserCommandsMixin:
         if not self._check_group_enabled(group_id):
             return False, "群未授权", True
 
-        lines = [
-            "📖 投喂规则",
-            "以下指令所有成员均可使用：",
-            "",
-            "通用指令：",
-            "/签到 — 每日签到获取积分",
-            "/积分 — 查看积分余额",
-            "/商店 — 查看可购买道具",
-            f"/购买 <道具名> [x数量] — 购买道具，单次最多{MAX_BATCH_QUANTITY}个",
-            "/背包 — 查看背包道具",
-            "/投喂记录 — 查看投喂历史",
-            "/投喂规则 — 查看本规则",
-            "",
-            "群聊指令：",
-            "/积分排行 — 查看本群积分排行",
-            f"/投喂 <道具名> [x数量] — 投喂Bot，单次最多{MAX_BATCH_QUANTITY}个",
-            "/饱食度 — 查看当前饱食度",
-            "/投喂排行 — 查看本群投喂排行",
-            "",
-            "管理员另有 /投喂管理 系列指令，仅管理员可执行",
-        ]
-
-        await self.ctx.send.text("\n".join(lines), stream_id)
+        await self.ctx.send.text(FEED_RULES_TEXT, stream_id)
         return True, "投喂规则", True

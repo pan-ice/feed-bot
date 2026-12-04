@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import List
+
 from maibot_sdk import Field, PluginConfigBase
 
 # 限制持久化覆盖值，避免超大整数在 SQLite 积分运算中溢出。
@@ -11,22 +13,34 @@ MAX_SIGN_BASE_POINTS = 1_000_000
 class PluginSectionConfig(PluginConfigBase):
     """插件基础配置。"""
 
-    __ui_label__ = "插件"
+    __ui_label__ = "插件基础"
     __ui_icon__ = "package"
     __ui_order__ = 0
 
-    enabled: bool = Field(default=True, description="是否启用投喂插件")
-    config_version: str = Field(default="1.3.0", description="配置版本")
+    enabled: bool = Field(
+        default=True,
+        description="关闭后需到 MaiBot 插件管理重新启用",
+        json_schema_extra={"label": "启用投喂插件"},
+    )
+    config_version: str = Field(
+        default="1.4.0",
+        description="随插件版本自动更新，不需要手动修改",
+        json_schema_extra={"label": "配置版本", "disabled": True},
+    )
 
 
 class AdminConfig(PluginConfigBase):
     """管理员配置。"""
 
-    __ui_label__ = "管理员"
+    __ui_label__ = "机器人管理员"
     __ui_icon__ = "shield"
     __ui_order__ = 1
 
-    admin_users: list[str] = Field(default_factory=list, description="Bot管理员QQ号列表")
+    admin_users: List[str] = Field(
+        default_factory=list,
+        description="有权在 QQ 使用机器人管理员指令的账号，不用于 WebUI 登录",
+        json_schema_extra={"label": "机器人管理员 QQ 号"},
+    )
 
 
 class SignConfig(PluginConfigBase):
@@ -36,44 +50,56 @@ class SignConfig(PluginConfigBase):
     __ui_icon__ = "calendar-check"
     __ui_order__ = 2
 
-    base_points: int = Field(default=10, description="签到基础积分")
-    consecutive_bonus: int = Field(default=5, description="连续签到额外奖励（每天递增）")
-    max_consecutive_bonus: int = Field(default=50, description="连续签到奖励上限")
+    base_points: int = Field(
+        default=10,
+        description="每次签到的默认基础积分。若有 QQ 管理指令设定的覆盖值，则覆盖值优先",
+        json_schema_extra={"label": "默认签到基础积分"},
+    )
+    consecutive_bonus: int = Field(
+        default=5,
+        description="每多连续签到一天，额外奖励增加的积分",
+        json_schema_extra={"label": "连续签到每日递增"},
+    )
+    max_consecutive_bonus: int = Field(
+        default=50,
+        description="连续签到的额外奖励上限，不含基础积分",
+        json_schema_extra={"label": "连续签到奖励上限"},
+    )
 
 
 class BotAttrConfig(PluginConfigBase):
     """Bot属性配置。"""
 
-    __ui_label__ = "Bot属性（bot_attr）"
+    __ui_label__ = "饱食度与求投喂"
     __ui_icon__ = "heart"
     __ui_order__ = 3
 
     initial_satiety: float = Field(
         default=80.0,
-        description="初始饱食度（0-100）",
-        json_schema_extra={"label": "初始饱食度（initial_satiety）"},
+        description="群首次初始化时的饱食度（0–100），不会重置已有群的饱食度",
+        json_schema_extra={"label": "初始饱食度"},
     )
     satiety_decay_rate: float = Field(
         default=0.5,
         description="饱食度每小时衰减量",
-        json_schema_extra={"label": "饱食度衰减量（satiety_decay_rate）"},
+        json_schema_extra={"label": "每小时衰减量"},
     )
     seek_feed_threshold: float = Field(
         default=30.0,
-        description="饱食度低于此值触发求投喂",
-        json_schema_extra={"label": "求投喂阈值（seek_feed_threshold）"},
+        description="群饱食度低于此值时可触发求投喂",
+        json_schema_extra={"label": "求投喂阈值"},
     )
     seek_feed_cooldown: float = Field(
         default=7200.0,
-        description="求投喂消息冷却时间（秒，默认2小时）",
-        json_schema_extra={"label": "求投喂冷却时间（seek_feed_cooldown）"},
+        description="同一群两次求投喂消息之间至少间隔的秒数（7200 秒为 2 小时）",
+        json_schema_extra={"label": "求投喂冷却时间（秒）"},
     )
     quiet_hours: str = Field(
         default="23:00-08:00",
-        description="求投喂安静时段，格式 'HH:MM-HH:MM'（24小时制），该时段内不发送求投喂消息；留空则不限制",
-        json_schema_extra={"label": "安静时段（quiet_hours）"},
+        description="按宿主时间，在指定时段内不求投喂。使用 24 小时制，可跨午夜（如 23:00-08:00），留空不限",
+        json_schema_extra={"label": "求投喂安静时段"},
     )
-    seek_feed_messages: list[str] = Field(
+    seek_feed_messages: List[str] = Field(
         default_factory=lambda: [
             "呜呜...好饿好饿...有没有人投喂我呀？🥺",
             "肚子咕咕叫了...能投喂我一些吃的吗？😢",
@@ -81,8 +107,8 @@ class BotAttrConfig(PluginConfigBase):
             "虽然还不算太饿，但如果有人投喂我就好了~",
             "好想吃东西呀...谁来投喂我一下嘛~",
         ],
-        description="求投喂消息列表，随机选择一条发送（LLM开启时优先用LLM生成）",
-        json_schema_extra={"label": "求投喂消息（seek_feed_messages）"},
+        description="未使用模型生成时，从这些求投喂文案中随机选取一条",
+        json_schema_extra={"label": "求投喂文案"},
     )
 
 
@@ -93,46 +119,68 @@ class GroupAdminEntry(PluginConfigBase):
     __ui_icon__ = "users"
     __ui_order__ = 0
 
-    group_id: str = Field(default="", description="群号")
+    group_id: str = Field(default="", description="要首次启用投喂的群号", json_schema_extra={"label": "群号"})
     admin_users: str = Field(
         default="",
-        description="管理员QQ号（多个用逗号、空格或 | 分隔）",
+        description="该群初始管理员的 QQ 号，多个用逗号、空格或竖线分隔",
+        json_schema_extra={"label": "初始群管理员 QQ 号"},
     )
 
     def gid(self) -> str:
         """返回清理后的群号。"""
-        return str(self.group_id or "").strip()
+        return self.group_id.strip()
 
-    def admin_list(self) -> list[str]:
+    def admin_list(self) -> List[str]:
         """返回解析后的管理员QQ列表。"""
-        return [s.strip() for s in str(self.admin_users or "").replace(",", " ").replace("|", " ").split() if s.strip()]
+        return self.admin_users.replace(",", " ").replace("，", " ").replace("|", " ").split()
 
 
 class FilterConfig(PluginConfigBase):
     """触发控制配置。"""
 
-    __ui_label__ = "触发控制"
+    __ui_label__ = "群授权初始化"
     __ui_icon__ = "filter"
     __ui_order__ = 4
 
-    group_admins: list[GroupAdminEntry] = Field(
+    group_admins: List[GroupAdminEntry] = Field(
         default_factory=list,
-        description="授权群初始配置，每项包含群号和管理员QQ。已初始化群以数据库授权为准",
+        description="仅首次启用登记的群。已启用群以数据库授权为准，应在投喂管理页中修改",
+        json_schema_extra={"label": "首次启用的群及管理员"},
     )
 
 
 class LLMConfig(PluginConfigBase):
     """LLM回复配置。"""
 
-    __ui_label__ = "LLM回复"
+    __ui_label__ = "模型回复"
     __ui_icon__ = "brain"
     __ui_order__ = 5
 
-    enabled: bool = Field(default=True, description="是否使用LLM生成投喂回复")
-    model: str = Field(default="replyer", description="LLM模型任务名（默认使用MaiBot的replyer模型）")
-    temperature: float = Field(default=0.8, description="LLM温度（越高越随机）")
-    max_tokens: int = Field(default=300, description="LLM最大token数（含reasoning token）")
-    fallback_reply: str = Field(default="谢谢你投喂我！好开心~", description="LLM不可用时的兜底回复")
+    enabled: bool = Field(
+        default=True,
+        description="用模型生成投喂回复和求投喂消息",
+        json_schema_extra={"label": "启用模型生成"},
+    )
+    model: str = Field(
+        default="replyer",
+        description="填写 MaiBot 的模型任务名，留空使用 replyer",
+        json_schema_extra={"label": "模型任务名"},
+    )
+    temperature: float = Field(
+        default=0.8,
+        description="生成随机程度（0–2），越高越多样",
+        json_schema_extra={"label": "生成温度"},
+    )
+    max_tokens: int = Field(
+        default=300,
+        description="每次生成允许的最大词元数，含推理词元",
+        json_schema_extra={"label": "最大词元数"},
+    )
+    fallback_reply: str = Field(
+        default="谢谢你投喂我！好开心~",
+        description="未启用模型或模型无法生成时，对投喂的固定回复",
+        json_schema_extra={"label": "固定投喂回复"},
+    )
 
     @property
     def effective_model(self) -> str:

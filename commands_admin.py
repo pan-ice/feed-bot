@@ -5,11 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 import re
-import time
 
 from maibot_sdk import Command
 
-from .config import FeedBotConfig, MAX_SIGN_BASE_POINTS
+from .config import FeedBotConfig
 from .db import AsyncDatabase
 from .utils import is_likely_emoji
 
@@ -50,6 +49,10 @@ class AdminCommandsMixin:
         if group_id and not self._is_group_enabled(group_id):
             return False
         return True
+
+    async def _grant_group_admin(self, group_id: str, user_id: str) -> None:
+        await self.db.add_group_admin(group_id, user_id)
+        self._enabled_groups.add(group_id)
 
     # ---- 道具参数解析 ----
 
@@ -117,22 +120,11 @@ class AdminCommandsMixin:
 
         satiety_bonus, emoji, desc = self._parse_item_rest(rest)
 
-        row = await self.db.fetchone(
-            "SELECT 1 FROM shop_items WHERE name = ? AND scope = 'global' AND is_on_sale = 1",
-            (name,),
-        )
-        if row:
+        if not await self.db.add_shop_item(
+            name, price, satiety_bonus, emoji=emoji, description=desc, created_by=user_id,
+        ):
             await self.ctx.send.text(f"全局道具「{name}」已存在", stream_id)
             return False, "道具已存在", True
-
-        await self.db.execute_commit(
-            """
-            INSERT INTO shop_items (name, emoji, description, price, scope, group_id,
-                                     is_on_sale, satiety_bonus, created_by, created_at)
-            VALUES (?, ?, ?, ?, 'global', '', 1, ?, ?, ?)
-            """,
-            (name, emoji, desc, price, satiety_bonus, user_id, time.time()),
-        )
 
         display = f"{emoji}{name}" if emoji else name
         await self.ctx.send.text(
@@ -168,11 +160,7 @@ class AdminCommandsMixin:
             await self.ctx.send.text("用法：/投喂管理 全局下架 <道具名>", stream_id)
             return False, "缺少道具名", True
 
-        rowcount = await self.db.execute_rowcount(
-            "UPDATE shop_items SET is_on_sale = 0 WHERE name = ? AND scope = 'global'",
-            (item_name,),
-        )
-        if rowcount == 0:
+        if not await self.db.archive_shop_item(item_name):
             await self.ctx.send.text(f"未找到全局道具「{item_name}」", stream_id)
             return False, "道具不存在", True
 
@@ -218,28 +206,16 @@ class AdminCommandsMixin:
             await self.ctx.send.text("饱食度必须是数字", stream_id)
             return False, "饱食度格式错误", True
 
-        if scope == "全局":
-            rowcount = await self.db.execute_rowcount(
-                "UPDATE shop_items SET satiety_bonus = ? WHERE name = ? AND scope = 'global' AND is_on_sale = 1",
-                (satiety_bonus, item_name),
-            )
-        else:
-            # 群道具：需要群号
-            effective_group = group_id
-            if not effective_group:
-                await self.ctx.send.text("修改群道具饱食度需要在群聊中使用", stream_id)
-                return False, "缺少群号", True
-            rowcount = await self.db.execute_rowcount(
-                "UPDATE shop_items SET satiety_bonus = ? WHERE name = ? AND scope = 'group' AND group_id = ? AND is_on_sale = 1",
-                (satiety_bonus, item_name, effective_group),
-            )
-
-        if rowcount == 0:
-            scope_label = "全局" if scope == "全局" else "群内"
+        # 群道具：需要群号
+        if scope == "群" and not group_id:
+            await self.ctx.send.text("修改群道具饱食度需要在群聊中使用", stream_id)
+            return False, "缺少群号", True
+        effective_group = group_id if scope == "群" else ""
+        scope_label = "全局" if scope == "全局" else "群内"
+        if not await self.db.set_item_satiety(item_name, satiety_bonus, effective_group):
             await self.ctx.send.text(f"未找到{scope_label}在售道具「{item_name}」", stream_id)
             return False, "道具不存在", True
 
-        scope_label = "全局" if scope == "全局" else "群内"
         await self.ctx.send.text(f"✅ {scope_label}道具「{item_name}」饱食度已修改为{satiety_bonus:+}", stream_id)
         return True, f"修改道具饱食度{item_name}", True
 
@@ -287,13 +263,7 @@ class AdminCommandsMixin:
             await self.ctx.send.text("数量必须是整数", stream_id)
             return False, "数量格式错误", True
 
-        uid = self.db.user_key(target_user, effective_group)
-        await self.db.ensure_user(target_user, "", effective_group)
-
-        await self.db.execute_commit(
-            "UPDATE users SET points = MAX(0, points + ?) WHERE user_id = ?",
-            (amount, uid),
-        )
+        await self.db.adjust_user_points(target_user, effective_group, amount)
 
         action = "增加" if amount >= 0 else "减少"
         await self.ctx.send.text(
@@ -398,14 +368,7 @@ class AdminCommandsMixin:
             await self.ctx.send.text("需要指定群号：/投喂管理 重置签到 <QQ号> <群号>", stream_id)
             return False, "缺少群号", True
 
-        uid = self.db.user_key(target_user, effective_group)
-        await self.db.execute_commit(
-            """
-            UPDATE users SET total_sign_days = 0, consecutive_sign_days = 0, last_sign_time = 0
-            WHERE user_id = ?
-            """,
-            (uid,),
-        )
+        await self.db.reset_user_sign(target_user, effective_group)
 
         await self.ctx.send.text(f"✅ 已重置 {target_user} 的签到记录", stream_id)
         return True, f"重置签到{target_user}", True
@@ -445,14 +408,12 @@ class AdminCommandsMixin:
             await self.ctx.send.text("数值必须是整数", stream_id)
             return False, "数值格式错误", True
 
-        if not 0 <= value <= MAX_SIGN_BASE_POINTS:
-            await self.ctx.send.text(
-                f"签到基础积分必须在 0-{MAX_SIGN_BASE_POINTS:,} 之间", stream_id
-            )
-            return False, "数值超出范围", True
-
         # 命令设置是独立于 config.toml 的全局持久化覆盖值
-        await self.db.set_setting("sign_base_points", str(value))
+        try:
+            await self.db.set_sign_base_points(value)
+        except ValueError as error:
+            await self.ctx.send.text(str(error), stream_id)
+            return False, "数值超出范围", True
 
         await self.ctx.send.text(f"✅ 签到基础积分已设置为 {value}", stream_id)
         return True, f"设置签到积分{value}", True
@@ -494,8 +455,7 @@ class AdminCommandsMixin:
             return False, "跨群授权", True
 
         # 写入数据库（运行时授权）
-        await self.db.add_group_admin(target_group_id, target_user)
-        self._enabled_groups.add(target_group_id)
+        await self._grant_group_admin(target_group_id, target_user)
 
         await self.ctx.send.text(
             f"✅ 已授权 {target_user} 为群 {target_group_id} 的管理员", stream_id
@@ -635,22 +595,11 @@ class AdminCommandsMixin:
 
         satiety_bonus, emoji, desc = self._parse_item_rest(rest)
 
-        row = await self.db.fetchone(
-            "SELECT 1 FROM shop_items WHERE name = ? AND scope = 'group' AND group_id = ? AND is_on_sale = 1",
-            (name, group_id),
-        )
-        if row:
+        if not await self.db.add_shop_item(
+            name, price, satiety_bonus, group_id=group_id, emoji=emoji, description=desc, created_by=user_id,
+        ):
             await self.ctx.send.text(f"本群道具「{name}」已存在", stream_id)
             return False, "道具已存在", True
-
-        await self.db.execute_commit(
-            """
-            INSERT INTO shop_items (name, emoji, description, price, scope, group_id,
-                                     is_on_sale, satiety_bonus, created_by, created_at)
-            VALUES (?, ?, ?, ?, 'group', ?, 1, ?, ?, ?)
-            """,
-            (name, emoji, desc, price, group_id, satiety_bonus, user_id, time.time()),
-        )
 
         display = f"{emoji}{name}" if emoji else name
         await self.ctx.send.text(
@@ -687,11 +636,7 @@ class AdminCommandsMixin:
             await self.ctx.send.text("用法：/投喂管理 群下架 <道具名>", stream_id)
             return False, "缺少道具名", True
 
-        rowcount = await self.db.execute_rowcount(
-            "UPDATE shop_items SET is_on_sale = 0 WHERE name = ? AND scope = 'group' AND group_id = ?",
-            (item_name, group_id),
-        )
-        if rowcount == 0:
+        if not await self.db.archive_shop_item(item_name, group_id):
             await self.ctx.send.text(f"未找到本群道具「{item_name}」", stream_id)
             return False, "道具不存在", True
 
