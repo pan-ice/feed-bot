@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, List, Tuple
 
 import asyncio
+import json
 import logging
+import os
+import re
 import sqlite3
 import threading
 import time
 
 from .config import FeedBotConfig, LEGACY_SIGN_CAP_KEY, MAX_SIGN_BASE_POINTS, SignConfig
 from .group_rules import GroupRuleOverrides, in_quiet_hours
-from .utils import DB_PATH
 
+DB_FILENAME = "feed_bot.db"
+LEGACY_DB_PATH = Path(__file__).absolute().parent / "data" / DB_FILENAME
+_PLUGIN_ID = "github.pan-ice.plugins-feed-bot"
+_WEBUI_BACKUP_NAME = re.compile(rf"{re.escape(_PLUGIN_ID)}\.[0-9]{{20}}")
+_LEGACY_DATA_TABLES = frozenset({"users", "shop_items", "user_inventory", "feed_records", "feed_groups"})
+_MIGRATION_LOCK_TIMEOUT_SECONDS = 15.0
+_MIGRATION_RETRY_SECONDS = 0.05
 _GROUP_ENABLED_MIGRATION_KEY = "group_enabled_authorization_v1"
 _GROUP_RULE_FIELDS = tuple(GroupRuleOverrides.model_fields)
 _GROUP_RULE_COLUMNS = ", ".join(_GROUP_RULE_FIELDS)
@@ -29,6 +41,97 @@ _SATIETY_AFTER_DECAY = """
 """
 
 
+def _legacy_database_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if path.with_name(f"{path.name}-wal").exists():
+            raise sqlite3.DatabaseError(f"旧库主文件缺失，但仍有 SQLite WAL 文件：{path}") from None
+        return False
+    return True
+
+
+def _find_legacy_database(legacy_path: Path) -> Path | None:
+    """优先使用安装目录里的旧库，否则检查本插件最近一次 WebUI 重装备份。"""
+    if _legacy_database_exists(legacy_path):
+        return legacy_path
+    if not legacy_path.is_absolute() or legacy_path.parent.name != "data" or legacy_path.name != DB_FILENAME:
+        return None
+
+    backups_dir = legacy_path.parent.parent.parent / ".update_backups"
+    if backups_dir.is_symlink() or backups_dir.is_junction():
+        raise sqlite3.DatabaseError(f"WebUI 更新备份目录不能是链接：{backups_dir}")
+    try:
+        latest = max(
+            (entry for entry in backups_dir.iterdir() if _WEBUI_BACKUP_NAME.fullmatch(entry.name)),
+            key=lambda entry: entry.name,
+            default=None,
+        )
+    except FileNotFoundError:
+        return None
+    if latest is None:
+        return None
+
+    data_dir = latest / "data"
+    manifest_path = latest / "_manifest.json"
+    archived_db = data_dir / DB_FILENAME
+    for path in (
+        latest,
+        data_dir,
+        manifest_path,
+        archived_db,
+        archived_db.with_name(f"{DB_FILENAME}-wal"),
+        archived_db.with_name(f"{DB_FILENAME}-shm"),
+    ):
+        if path.is_symlink() or path.is_junction():
+            raise sqlite3.DatabaseError(f"WebUI 更新备份不能包含链接：{path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("id") != _PLUGIN_ID:
+        raise sqlite3.DatabaseError(f"WebUI 更新备份不属于投喂插件：{latest}")
+    return archived_db if _legacy_database_exists(archived_db) else None
+
+
+def _write_legacy_snapshot(source_path: Path, backup_path: Path) -> None:
+    lock_deadline = time.monotonic() + _MIGRATION_LOCK_TIMEOUT_SECONDS
+
+    def check_progress(status: int, _remaining: int, _total: int) -> None:
+        nonlocal lock_deadline
+        if status == sqlite3.SQLITE_OK:
+            lock_deadline = time.monotonic() + _MIGRATION_LOCK_TIMEOUT_SECONDS
+        elif status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() >= lock_deadline:
+            raise sqlite3.OperationalError(f"旧库锁定，备份超时：{source_path}")
+
+    source_uri = f"{source_path.absolute().as_uri()}?mode=ro"
+    with (
+        closing(sqlite3.connect(source_uri, uri=True, timeout=_MIGRATION_RETRY_SECONDS)) as source,
+        closing(sqlite3.connect(backup_path)) as backup,
+    ):
+        source.backup(backup, pages=128, progress=check_progress, sleep=_MIGRATION_RETRY_SECONDS)
+        if backup.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+            raise sqlite3.DatabaseError(f"投喂数据库备份未能生成独立的 SQLite 文件：{source_path}")
+        if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise sqlite3.DatabaseError(f"投喂数据库备份未通过完整性检查：{source_path}")
+        tables = {row[0] for row in backup.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        missing_tables = _LEGACY_DATA_TABLES - tables
+        if missing_tables:
+            raise sqlite3.DatabaseError(f"旧库缺少投喂数据表：{', '.join(sorted(missing_tables))}（{source_path}）")
+
+
+def _publish_legacy_snapshot(source_path: Path, target_path: Path) -> bool:
+    """发布经过校验的旧库快照，不覆盖已有数据库。"""
+    with TemporaryDirectory(prefix=".feed-db-migration-", dir=target_path.parent) as staging_dir:
+        backup_path = Path(staging_dir) / target_path.name
+        _write_legacy_snapshot(source_path, backup_path)
+        try:
+            if os.name == "nt":
+                backup_path.rename(target_path)
+            else:
+                os.link(backup_path, target_path)
+        except FileExistsError:
+            return False
+    return True
+
+
 class _Rollback(Exception):
     """用于在 run_in_transaction 中安全回滚事务的信号异常。
 
@@ -41,48 +144,56 @@ class _Rollback(Exception):
 class AsyncDatabase:
     """线程安全的异步 SQLite 数据库封装。"""
 
-    def __init__(self, config: FeedBotConfig | None = None) -> None:
-        self._config: FeedBotConfig | None = config
+    def __init__(self, path: Path, config: FeedBotConfig) -> None:
+        self._path = path
+        self.config = config
         self._db: sqlite3.Connection | None = None
         self._lock = threading.Lock()
 
-    @property
-    def config(self) -> FeedBotConfig:
-        if self._config is None:
-            raise RuntimeError("数据库配置尚未注入，请在 on_load 后使用")
-        return self._config
-
-    @config.setter
-    def config(self, value: FeedBotConfig) -> None:
-        self._config = value
-
     # ---- 连接管理 ----
 
-    def open(self) -> None:
-        """打开数据库连接并初始化表结构（同步，由 asyncio.to_thread 调用）。"""
-        # isolation_level=None 关闭 Python 自动事务管理，由代码手动控制 BEGIN/COMMIT/ROLLBACK
-        # 避免手动 BEGIN 与 Python 隐式事务冲突导致 OperationalError
-        self._db = sqlite3.connect(DB_PATH, check_same_thread=False, isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        try:
-            self._db.execute("BEGIN")
-            self._init_tables()
-            self._db.execute("COMMIT")
-        except Exception:
-            self._db.execute("ROLLBACK")
-            raise
-        # 迁移单独一个事务，失败不影响建表
-        try:
-            self._migrate_per_group_data()
-        except Exception as e:
-            # 迁移失败不应阻塞加载，记录错误后继续
-            logging.getLogger(__name__).error(f"数据迁移失败: {e}")
+    def open(self, *, legacy_path: Path | None = None) -> Path | None:
+        """打开数据库并初始化表结构，迁移旧库时返回其来源路径。"""
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            migrated_from = None
+            if legacy_path is not None and not (self._path.exists() or self._path.is_symlink()):
+                source_path = None
+                try:
+                    source_path = _find_legacy_database(legacy_path)
+                    if source_path is not None and _publish_legacy_snapshot(source_path, self._path):
+                        migrated_from = source_path
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    raise RuntimeError(
+                        f"投喂数据库迁移失败：{source_path or legacy_path} → {self._path}（{error}）"
+                    ) from error
+
+            # isolation_level=None 关闭 Python 自动事务管理，由代码手动控制 BEGIN/COMMIT/ROLLBACK
+            # 避免手动 BEGIN 与 Python 隐式事务冲突导致 OperationalError
+            self._db = connection = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
+            try:
+                connection.execute("PRAGMA journal_mode=WAL")
+                with connection:
+                    connection.execute("BEGIN")
+                    self._init_tables()
+            except Exception:
+                connection.close()
+                self._db = None
+                raise
+            # 迁移单独一个事务，失败不影响建表
+            try:
+                self._migrate_per_group_data()
+            except Exception as error:
+                # 迁移失败不应阻塞加载，记录错误后继续
+                logging.getLogger(__name__).error(f"数据迁移失败: {error}")
+            return migrated_from
 
     def close(self) -> None:
         """关闭数据库连接（同步，由 asyncio.to_thread 调用）。"""
-        if self._db:
-            self._db.close()
-            self._db = None
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     @property
     def is_open(self) -> bool:
@@ -96,9 +207,9 @@ class AsyncDatabase:
         """线程安全地执行 SQL 并返回 fetchall 结果。"""
 
         def _do() -> list[tuple[Any, ...]]:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 cursor = self._db.execute(sql, params)
                 return cursor.fetchall()
 
@@ -110,9 +221,9 @@ class AsyncDatabase:
         """线程安全地执行 SQL 并返回 fetchone 结果。"""
 
         def _do() -> tuple[Any, ...] | None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 cursor = self._db.execute(sql, params)
                 return cursor.fetchone()
 
@@ -124,9 +235,9 @@ class AsyncDatabase:
         """线程安全地执行 SQL 并提交（单语句事务）。"""
 
         def _do() -> None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 self._db.execute("BEGIN")
                 self._db.execute(sql, params)
                 self._db.execute("COMMIT")
@@ -139,9 +250,9 @@ class AsyncDatabase:
         """线程安全地执行 UPDATE/DELETE 并返回影响行数（单语句事务）。"""
 
         def _do() -> int:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 self._db.execute("BEGIN")
                 cursor = self._db.execute(sql, params)
                 self._db.execute("COMMIT")
@@ -153,9 +264,9 @@ class AsyncDatabase:
         """线程安全地提交事务。"""
 
         def _do() -> None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 self._db.execute("COMMIT")
 
         await asyncio.to_thread(_do)
@@ -166,9 +277,9 @@ class AsyncDatabase:
         """线程安全地执行多条 SQL 并提交（多语句事务）。"""
 
         def _do() -> None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 self._db.execute("BEGIN")
                 for params in params_seq:
                     self._db.execute(sql, params)
@@ -186,9 +297,9 @@ class AsyncDatabase:
        抛出 _Rollback 时回滚并返回 None（不视为错误）。
         """
         def _do() -> Any:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 try:
                     self._db.execute("BEGIN")
                     cursor = self._db.cursor()

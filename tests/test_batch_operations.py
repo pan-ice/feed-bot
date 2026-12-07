@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta
 from importlib import util
 from inspect import Parameter, signature
@@ -8,19 +10,23 @@ from typing import Any
 import asyncio
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import tomllib
 
 import pytest
 import pytest_asyncio
 from maibot_sdk.components import collect_components
+from maibot_sdk.context import PluginContext
 from maibot_sdk.types import ComponentType
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = "feed_bot_test_plugin"
+PLUGIN_ID = "github.pan-ice.plugins-feed-bot"
 
 
 def _load_plugin_package() -> None:
@@ -91,6 +97,23 @@ class FakeContext:
         self.logger = logging.getLogger("feed_bot_test")
 
 
+def _startup_instance(config_path: Path, context: FakeContext | PluginContext) -> plugin_module.FeedBotPlugin:
+    config_path.touch(exist_ok=True)
+    runtime = plugin_module.FeedBotPlugin()
+    runtime.config_file = plugin_module.FeedConfigFile(config_path)
+    runtime.set_plugin_config({})
+    runtime._set_context(context)
+    return runtime
+
+
+def _write_probe_group(db_path: Path, group_id: str) -> None:
+    database = AsyncDatabase(db_path, FeedBotConfig())
+    database.open()
+    database.close()
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute("INSERT INTO feed_groups (group_id, created_at) VALUES (?, 0)", (group_id,))
+
+
 class PluginHarness(UserCommandsMixin, FeedWebUIMixin):
     def __init__(self, db: AsyncDatabase, config_path: Path) -> None:
         self.db = db
@@ -108,15 +131,266 @@ class PluginHarness(UserCommandsMixin, FeedWebUIMixin):
 
 
 @pytest_asyncio.fixture
-async def plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(db_module, "DB_PATH", str(tmp_path / "feed_bot.db"))
-    database = AsyncDatabase(FeedBotConfig())
-    database.open()
+async def plugin(tmp_path: Path):
+    database = AsyncDatabase(tmp_path / "feed_bot.db", FeedBotConfig())
+    await asyncio.to_thread(database.open)
     instance = PluginHarness(database, tmp_path / "config.toml")
     try:
         yield instance
     finally:
+        await asyncio.to_thread(database.close)
+
+
+@pytest.mark.asyncio
+async def test_plugin_startup_migrates_uncheckpointed_data_and_uses_managed_database(
+    plugin: PluginHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy_path = tmp_path / "feed_bot.db"
+    managed_dir = tmp_path / "bot-space" / "data" / "plugins" / "github.pan-ice.plugins-feed-bot"
+    monkeypatch.setattr(plugin_module, "LEGACY_DB_PATH", legacy_path)
+    before_write = legacy_path.read_bytes()
+    assert "message" in await plugin.webui_grant("10001", "20002")
+    assert "message" in await plugin.webui_points("30003", "10001", 37)
+    assert legacy_path.read_bytes() == before_write
+
+    context = FakeContext()
+    context.paths = SimpleNamespace(data_dir=managed_dir)
+    runtime = _startup_instance(tmp_path / "config.toml", context)
+    await runtime.on_load()
+    try:
+        assert (managed_dir / "feed_bot.db").is_file()
+        assert (await runtime.webui_member("30003", "10001"))["member"]["points"] == 37
+        assert "message" in await runtime.webui_points("30003", "10001", 5)
+        assert (await plugin.webui_member("30003", "10001"))["member"]["points"] == 37
+    finally:
+        await runtime.on_unload()
+
+    await runtime.on_load()
+    try:
+        assert (await runtime.webui_member("30003", "10001"))["member"]["points"] == 42
+        assert legacy_path.is_file()
+    finally:
+        await runtime.on_unload()
+
+
+@pytest.mark.parametrize("managed", [True, False], ids=["bot-space", "legacy-host"])
+@pytest.mark.asyncio
+async def test_fresh_install_initializes_only_the_selected_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool
+) -> None:
+    legacy_path = tmp_path / "plugin" / "data" / "feed_bot.db"
+    managed_path = tmp_path / "bot-space" / "data" / "plugins" / "github.pan-ice.plugins-feed-bot" / "feed_bot.db"
+    monkeypatch.setattr(plugin_module, "LEGACY_DB_PATH", legacy_path)
+    context = FakeContext()
+    if managed:
+        context.paths = SimpleNamespace(data_dir=managed_path.parent)
+    runtime = _startup_instance(tmp_path / "config.toml", context)
+    await runtime.on_load()
+    try:
+        assert managed_path.is_file() is managed
+        assert legacy_path.is_file() is not managed
+        assert await runtime.webui_member("30003", "10001") == {"member": None}
+    finally:
+        await runtime.on_unload()
+
+
+@pytest.mark.parametrize("source_case", ["corrupt-db", "orphaned-wal", "empty-db", "unrelated-db"])
+def test_database_migration_failure_does_not_create_a_replacement(
+    tmp_path: Path, source_case: str
+) -> None:
+    legacy_path = tmp_path / "feed_bot.db"
+    remaining_file = legacy_path.with_name("feed_bot.db-wal") if source_case == "orphaned-wal" else legacy_path
+    if source_case == "unrelated-db":
+        with closing(sqlite3.connect(legacy_path)) as connection:
+            connection.execute("CREATE TABLE unrelated (value INTEGER)")
+    else:
+        remaining_file.write_bytes(b"" if source_case == "empty-db" else b"invalid SQLite data")
+    contents = remaining_file.read_bytes()
+    managed_path = tmp_path / "managed" / "feed_bot.db"
+    database = AsyncDatabase(managed_path, FeedBotConfig())
+
+    with pytest.raises(RuntimeError, match="数据库迁移失败"):
+        database.open(legacy_path=legacy_path)
+
+    assert remaining_file.read_bytes() == contents
+    assert not database.is_open
+    assert not list(managed_path.parent.iterdir())
+
+
+@pytest.mark.parametrize("source_case", ["latest-backup", "active", "managed", "no-latest-database", "wrong-identity"])
+@pytest.mark.asyncio
+async def test_plugin_startup_after_webui_directory_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_case: str
+) -> None:
+    plugins_dir = tmp_path / "plugins"
+    legacy_path = plugins_dir / "feed-bot" / "data" / "feed_bot.db"
+    managed_dir = tmp_path / "data" / "plugins" / PLUGIN_ID
+    backups_dir = plugins_dir / ".update_backups"
+    older_backup = backups_dir / f"{PLUGIN_ID}.20261206120000000000"
+    latest_backup = backups_dir / f"{PLUGIN_ID}.20261207120000000000"
+    latest_db = latest_backup / "data" / "feed_bot.db"
+
+    def create_backups() -> None:
+        _write_probe_group(older_backup / "data" / "feed_bot.db", "older")
+        (older_backup / "_manifest.json").write_text(json.dumps({"id": PLUGIN_ID}), encoding="utf-8")
+        latest_backup.mkdir()
+        manifest_id = "another.feed-plugin" if source_case == "wrong-identity" else PLUGIN_ID
+        (latest_backup / "_manifest.json").write_text(json.dumps({"id": manifest_id}), encoding="utf-8")
+        if source_case != "no-latest-database":
+            _write_probe_group(latest_db, "backup")
+        if source_case == "active":
+            _write_probe_group(legacy_path, "active")
+        if source_case == "managed":
+            _write_probe_group(managed_dir / "feed_bot.db", "managed")
+
+    await asyncio.to_thread(create_backups)
+    monkeypatch.setattr(plugin_module, "LEGACY_DB_PATH", legacy_path)
+    context = FakeContext()
+    context.paths = SimpleNamespace(data_dir=managed_dir)
+    runtime = _startup_instance(tmp_path / "config.toml", context)
+
+    if source_case == "wrong-identity":
+        with pytest.raises(RuntimeError, match="数据库迁移失败"):
+            await runtime.on_load()
+        assert not (managed_dir / "feed_bot.db").exists()
+        return
+
+    await runtime.on_load()
+    try:
+        expected = {
+            "latest-backup": ("backup",),
+            "active": ("active",),
+            "managed": ("managed",),
+            "no-latest-database": None,
+        }[source_case]
+        assert await runtime.db.fetchone("SELECT group_id FROM feed_groups") == expected
+        if source_case != "no-latest-database":
+            assert latest_db.is_file()
+    finally:
+        await runtime.on_unload()
+
+
+@pytest.mark.asyncio
+async def test_old_host_ignores_the_sdk_default_relative_data_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy_path = tmp_path / "plugins" / "feed-bot" / "data" / "feed_bot.db"
+    await asyncio.to_thread(_write_probe_group, legacy_path, "legacy")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(plugin_module, "LEGACY_DB_PATH", legacy_path)
+    context = PluginContext(plugin_id=PLUGIN_ID)
+    runtime = _startup_instance(tmp_path / "config.toml", context)
+    await runtime.on_load()
+    try:
+        assert await runtime.db.fetchone("SELECT group_id FROM feed_groups") == ("legacy",)
+        assert not (tmp_path / "data" / "plugins" / PLUGIN_ID / "feed_bot.db").exists()
+    finally:
+        await runtime.on_unload()
+
+
+def test_legacy_database_migration_times_out_under_exclusive_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy_path = tmp_path / "legacy.db"
+    managed_path = tmp_path / "managed" / "feed_bot.db"
+    _write_probe_group(legacy_path, "legacy")
+    database = AsyncDatabase(managed_path, FeedBotConfig())
+    monkeypatch.setattr(db_module, "_MIGRATION_LOCK_TIMEOUT_SECONDS", 0.15)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor, closing(sqlite3.connect(legacy_path)) as blocker:
+            assert blocker.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone() == ("exclusive",)
+            blocker.execute("BEGIN EXCLUSIVE")
+            task = executor.submit(database.open, legacy_path=legacy_path)
+            with pytest.raises(RuntimeError, match="备份超时"):
+                task.result(timeout=2)
+        assert not managed_path.exists()
+        assert not list(managed_path.parent.iterdir())
+    finally:
         database.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows uses no-replace rename instead of a hard link")
+def test_windows_migration_does_not_require_hard_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy_path = tmp_path / "legacy.db"
+    _write_probe_group(legacy_path, "legacy")
+    managed_path = tmp_path / "managed" / "feed_bot.db"
+    database = AsyncDatabase(managed_path, FeedBotConfig())
+
+    def reject_hard_link(source: Path, target: Path) -> None:
+        raise OSError("hard links are not supported")
+
+    monkeypatch.setattr(os, "link", reject_hard_link)
+    try:
+        assert database.open(legacy_path=legacy_path)
+        assert managed_path.is_file()
+        assert legacy_path.is_file()
+    finally:
+        database.close()
+
+
+def test_migration_preserves_a_database_created_before_snapshot_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy_path = tmp_path / "legacy.db"
+    _write_probe_group(legacy_path, "legacy")
+    managed_path = tmp_path / "managed" / "feed_bot.db"
+    write_snapshot = db_module._write_legacy_snapshot
+
+    def write_snapshot_with_competing_writer(source_path: Path, backup_path: Path) -> None:
+        write_snapshot(source_path, backup_path)
+        _write_probe_group(managed_path, "existing")
+
+    monkeypatch.setattr(db_module, "_write_legacy_snapshot", write_snapshot_with_competing_writer)
+    database = AsyncDatabase(managed_path, FeedBotConfig())
+    try:
+        assert database.open(legacy_path=legacy_path) is None
+        with closing(sqlite3.connect(managed_path)) as connection:
+            assert connection.execute("SELECT group_id FROM feed_groups").fetchall() == [("existing",)]
+    finally:
+        database.close()
+
+
+@pytest.mark.asyncio
+async def test_database_close_waits_for_cancelled_transaction(tmp_path: Path) -> None:
+    db_path = tmp_path / "feed_bot.db"
+    database = AsyncDatabase(db_path, FeedBotConfig())
+    await asyncio.to_thread(database.open)
+    await database.execute_commit("CREATE TABLE close_probe (value INTEGER)")
+    loop = asyncio.get_running_loop()
+    transaction_started = asyncio.Event()
+    finish_transaction = threading.Event()
+
+    def write(cursor: sqlite3.Cursor) -> None:
+        cursor.execute("INSERT INTO close_probe VALUES (1)")
+        loop.call_soon_threadsafe(transaction_started.set)
+        if not finish_transaction.wait(timeout=5):
+            raise TimeoutError("Transaction release timed out")
+
+    transaction_task = asyncio.create_task(database.run_in_transaction(write))
+    close_task = None
+    try:
+        await asyncio.wait_for(transaction_started.wait(), timeout=5)
+        transaction_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await transaction_task
+
+        close_task = asyncio.create_task(asyncio.to_thread(database.close))
+        _, pending = await asyncio.wait({close_task}, timeout=0.1)
+        assert close_task in pending
+    finally:
+        finish_transaction.set()
+        if close_task is None:
+            await asyncio.gather(transaction_task, return_exceptions=True)
+            await asyncio.to_thread(database.close)
+        else:
+            await close_task
+
+    await asyncio.to_thread(database.open)
+    try:
+        assert await database.execute("SELECT value FROM close_probe") == [(1,)]
+    finally:
+        await asyncio.to_thread(database.close)
 
 
 @pytest.mark.parametrize(
@@ -472,7 +746,6 @@ async def test_satiety_data_does_not_enable_unapproved_group(
 @pytest.mark.asyncio
 async def test_legacy_group_receives_configured_admin_during_schema_migration(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_path = tmp_path / "legacy_feed_bot.db"
     legacy_db = sqlite3.connect(db_path)
@@ -500,12 +773,11 @@ async def test_legacy_group_receives_configured_admin_during_schema_migration(
     legacy_db.commit()
     legacy_db.close()
 
-    monkeypatch.setattr(db_module, "DB_PATH", str(db_path))
     config = FeedBotConfig()
     config.filter.group_admins = [
         GroupAdminEntry(group_id="legacy-group", admin_users="configured-admin")
     ]
-    database = AsyncDatabase(config)
+    database = AsyncDatabase(db_path, config)
     database.open()
     try:
         assert await database.get_group_admins("legacy-group") == ["configured-admin"]
