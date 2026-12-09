@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import inspect
 import random
 import re
 import time
-from datetime import datetime, time as dt_time
-from typing import Any
 
 from .config import FeedBotConfig
 from .db import AsyncDatabase
+from .group_rules import in_quiet_hours
 
 # 匹配可能干扰 LLM 指令的常见注入模式（best-effort，非安全边界）
 # 覆盖中英文的「忽略/无视/不要遵守 + 之前/以上/所有 + 指令/规则/提示」组合
@@ -51,36 +52,6 @@ class LoopTasksMixin:
     config: FeedBotConfig
     _running: bool
 
-    # ---- 安静时段判断 ----
-
-    @staticmethod
-    def _in_quiet_hours(quiet_hours: str, now: datetime | None = None) -> bool:
-        """判断当前时间是否在安静时段内。
-
-        quiet_hours 格式 'HH:MM-HH:MM'（24小时制），留空返回 False。
-        支持跨午夜时段，如 '23:00-08:00'。
-        """
-        spec = (quiet_hours or "").strip()
-        if not spec:
-            return False
-
-        m = re.match(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$", spec)
-        if not m:
-            return False
-
-        sh, sm, eh, em = (int(g) for g in m.groups())
-        start = dt_time(sh, sm)
-        end = dt_time(eh, em)
-        current = (now or datetime.now()).time()
-
-        if start == end:
-            return False
-        if start < end:
-            # 同一天内，如 00:00-06:00
-            return start <= current < end
-        # 跨午夜，如 23:00-08:00
-        return current >= start or current < end
-
     async def _generate_llm(
         self,
         prompt: str,
@@ -112,7 +83,7 @@ class LoopTasksMixin:
                     break
 
                 # 批量衰减所有群饱食度
-                await self.db.apply_satiety_decay_batch(self.config.bot_attr.satiety_decay_rate)
+                await self.db.apply_satiety_decay_batch()
 
                 self.ctx.logger.debug("饱食度衰减检查完成")
                 await asyncio.sleep(3600)
@@ -129,9 +100,6 @@ class LoopTasksMixin:
                 if not self._running or not self.db.is_open:
                     break
 
-                threshold = self.config.bot_attr.seek_feed_threshold
-                cooldown = self.config.bot_attr.seek_feed_cooldown
-
                 try:
                     group_streams = await self.ctx.chat.get_group_streams()
                     if group_streams:
@@ -147,8 +115,11 @@ class LoopTasksMixin:
                             if not self._is_group_enabled(stream_group_id):
                                 continue
 
-                            satiety = await self.db.get_satiety(stream_group_id, self.config)
-                            if satiety >= threshold:
+                            rules = await self.db.get_group_rules(stream_group_id)
+                            attr = rules.apply_bot_attr(self.config.bot_attr)
+
+                            satiety = await self.db.get_satiety(stream_group_id)
+                            if satiety >= attr.seek_feed_threshold:
                                 continue
 
                             # 检查冷却时间
@@ -157,15 +128,15 @@ class LoopTasksMixin:
                                 (stream_group_id,),
                             )
                             last_seek_time = row[0] if row else 0
-                            if time.time() - last_seek_time < cooldown:
+                            if time.time() - last_seek_time < attr.seek_feed_cooldown:
                                 continue
 
                             # 安静时段内不发送求投喂消息（不打扰用户休息）
-                            if self._in_quiet_hours(self.config.bot_attr.quiet_hours):
+                            if in_quiet_hours(attr.quiet_hours):
                                 continue
 
                             # 从自定义消息列表中随机选择一条
-                            messages = self.config.bot_attr.seek_feed_messages
+                            messages = attr.seek_feed_messages
                             seek_msg = random.choice(messages) if messages else "好饿...有人投喂我吗？🥺"
 
                             # 如果开启了 LLM，尝试生成更自然的求喂消息
@@ -199,6 +170,10 @@ class LoopTasksMixin:
 
                             # 发送求喂消息
                             try:
+                                current_rules = await self.db.get_group_rules(stream_group_id)
+                                period = current_rules.apply_bot_attr(self.config.bot_attr).quiet_hours
+                                if not self._is_group_enabled(stream_group_id) or in_quiet_hours(period):
+                                    continue
                                 await self.ctx.send.text(seek_msg, stream_session_id)
                                 # 更新最后求喂时间
                                 await self.db.execute_commit(

@@ -2,18 +2,134 @@
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, List, Tuple
 
 import asyncio
+import json
 import logging
+import os
+import re
 import sqlite3
 import threading
 import time
 
-from .config import FeedBotConfig
-from .utils import DB_PATH
+from .config import FeedBotConfig, LEGACY_SIGN_CAP_KEY, MAX_SIGN_BASE_POINTS, SignConfig
+from .group_rules import GroupRuleOverrides, in_quiet_hours
 
+DB_FILENAME = "feed_bot.db"
+LEGACY_DB_PATH = Path(__file__).absolute().parent / "data" / DB_FILENAME
+_PLUGIN_ID = "github.pan-ice.plugins-feed-bot"
+_WEBUI_BACKUP_NAME = re.compile(rf"{re.escape(_PLUGIN_ID)}\.[0-9]{{20}}")
+_LEGACY_DATA_TABLES = frozenset({"users", "shop_items", "user_inventory", "feed_records", "feed_groups"})
+_MIGRATION_LOCK_TIMEOUT_SECONDS = 15.0
+_MIGRATION_RETRY_SECONDS = 0.05
 _GROUP_ENABLED_MIGRATION_KEY = "group_enabled_authorization_v1"
+_GROUP_RULE_FIELDS = tuple(GroupRuleOverrides.model_fields)
+_GROUP_RULE_COLUMNS = ", ".join(_GROUP_RULE_FIELDS)
+_GROUP_RULE_PLACEHOLDERS = ", ".join(f":{name}" for name in _GROUP_RULE_FIELDS)
+_GROUP_RULE_UPDATES = ", ".join(f"{name} = excluded.{name}" for name in _GROUP_RULE_FIELDS)
+_SATIETY_AFTER_DECAY = """
+    CASE WHEN last_decay_time <= 0 THEN satiety ELSE MAX(0.0, satiety -
+        MAX(0.0, :now - last_decay_time) / 3600.0 * COALESCE(
+            (SELECT satiety_decay_rate FROM feed_group_rules WHERE group_id = feed_groups.group_id),
+            :default_rate
+        )
+    ) END
+"""
+
+
+def _legacy_database_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if path.with_name(f"{path.name}-wal").exists():
+            raise sqlite3.DatabaseError(f"旧库主文件缺失，但仍有 SQLite WAL 文件：{path}") from None
+        return False
+    return True
+
+
+def _find_legacy_database(legacy_path: Path) -> Path | None:
+    """优先使用安装目录里的旧库，否则检查本插件最近一次 WebUI 重装备份。"""
+    if _legacy_database_exists(legacy_path):
+        return legacy_path
+    if not legacy_path.is_absolute() or legacy_path.parent.name != "data" or legacy_path.name != DB_FILENAME:
+        return None
+
+    backups_dir = legacy_path.parent.parent.parent / ".update_backups"
+    if backups_dir.is_symlink() or backups_dir.is_junction():
+        raise sqlite3.DatabaseError(f"WebUI 更新备份目录不能是链接：{backups_dir}")
+    try:
+        latest = max(
+            (entry for entry in backups_dir.iterdir() if _WEBUI_BACKUP_NAME.fullmatch(entry.name)),
+            key=lambda entry: entry.name,
+            default=None,
+        )
+    except FileNotFoundError:
+        return None
+    if latest is None:
+        return None
+
+    data_dir = latest / "data"
+    manifest_path = latest / "_manifest.json"
+    archived_db = data_dir / DB_FILENAME
+    for path in (
+        latest,
+        data_dir,
+        manifest_path,
+        archived_db,
+        archived_db.with_name(f"{DB_FILENAME}-wal"),
+        archived_db.with_name(f"{DB_FILENAME}-shm"),
+    ):
+        if path.is_symlink() or path.is_junction():
+            raise sqlite3.DatabaseError(f"WebUI 更新备份不能包含链接：{path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("id") != _PLUGIN_ID:
+        raise sqlite3.DatabaseError(f"WebUI 更新备份不属于投喂插件：{latest}")
+    return archived_db if _legacy_database_exists(archived_db) else None
+
+
+def _write_legacy_snapshot(source_path: Path, backup_path: Path) -> None:
+    lock_deadline = time.monotonic() + _MIGRATION_LOCK_TIMEOUT_SECONDS
+
+    def check_progress(status: int, _remaining: int, _total: int) -> None:
+        nonlocal lock_deadline
+        if status == sqlite3.SQLITE_OK:
+            lock_deadline = time.monotonic() + _MIGRATION_LOCK_TIMEOUT_SECONDS
+        elif status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() >= lock_deadline:
+            raise sqlite3.OperationalError(f"旧库锁定，备份超时：{source_path}")
+
+    source_uri = f"{source_path.absolute().as_uri()}?mode=ro"
+    with (
+        closing(sqlite3.connect(source_uri, uri=True, timeout=_MIGRATION_RETRY_SECONDS)) as source,
+        closing(sqlite3.connect(backup_path)) as backup,
+    ):
+        source.backup(backup, pages=128, progress=check_progress, sleep=_MIGRATION_RETRY_SECONDS)
+        if backup.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+            raise sqlite3.DatabaseError(f"投喂数据库备份未能生成独立的 SQLite 文件：{source_path}")
+        if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise sqlite3.DatabaseError(f"投喂数据库备份未通过完整性检查：{source_path}")
+        tables = {row[0] for row in backup.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        missing_tables = _LEGACY_DATA_TABLES - tables
+        if missing_tables:
+            raise sqlite3.DatabaseError(f"旧库缺少投喂数据表：{', '.join(sorted(missing_tables))}（{source_path}）")
+
+
+def _publish_legacy_snapshot(source_path: Path, target_path: Path) -> bool:
+    """发布经过校验的旧库快照，不覆盖已有数据库。"""
+    with TemporaryDirectory(prefix=".feed-db-migration-", dir=target_path.parent) as staging_dir:
+        backup_path = Path(staging_dir) / target_path.name
+        _write_legacy_snapshot(source_path, backup_path)
+        try:
+            if os.name == "nt":
+                backup_path.rename(target_path)
+            else:
+                os.link(backup_path, target_path)
+        except FileExistsError:
+            return False
+    return True
 
 
 class _Rollback(Exception):
@@ -28,48 +144,56 @@ class _Rollback(Exception):
 class AsyncDatabase:
     """线程安全的异步 SQLite 数据库封装。"""
 
-    def __init__(self, config: FeedBotConfig | None = None) -> None:
-        self._config: FeedBotConfig | None = config
+    def __init__(self, path: Path, config: FeedBotConfig) -> None:
+        self._path = path
+        self.config = config
         self._db: sqlite3.Connection | None = None
         self._lock = threading.Lock()
 
-    @property
-    def config(self) -> FeedBotConfig:
-        if self._config is None:
-            raise RuntimeError("数据库配置尚未注入，请在 on_load 后使用")
-        return self._config
-
-    @config.setter
-    def config(self, value: FeedBotConfig) -> None:
-        self._config = value
-
     # ---- 连接管理 ----
 
-    def open(self) -> None:
-        """打开数据库连接并初始化表结构（同步，由 asyncio.to_thread 调用）。"""
-        # isolation_level=None 关闭 Python 自动事务管理，由代码手动控制 BEGIN/COMMIT/ROLLBACK
-        # 避免手动 BEGIN 与 Python 隐式事务冲突导致 OperationalError
-        self._db = sqlite3.connect(DB_PATH, check_same_thread=False, isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        try:
-            self._db.execute("BEGIN")
-            self._init_tables()
-            self._db.execute("COMMIT")
-        except Exception:
-            self._db.execute("ROLLBACK")
-            raise
-        # 迁移单独一个事务，失败不影响建表
-        try:
-            self._migrate_per_group_data()
-        except Exception as e:
-            # 迁移失败不应阻塞加载，记录错误后继续
-            logging.getLogger(__name__).error(f"数据迁移失败: {e}")
+    def open(self, *, legacy_path: Path | None = None) -> Path | None:
+        """打开数据库并初始化表结构，迁移旧库时返回其来源路径。"""
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            migrated_from = None
+            if legacy_path is not None and not (self._path.exists() or self._path.is_symlink()):
+                source_path = None
+                try:
+                    source_path = _find_legacy_database(legacy_path)
+                    if source_path is not None and _publish_legacy_snapshot(source_path, self._path):
+                        migrated_from = source_path
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    raise RuntimeError(
+                        f"投喂数据库迁移失败：{source_path or legacy_path} → {self._path}（{error}）"
+                    ) from error
+
+            # isolation_level=None 关闭 Python 自动事务管理，由代码手动控制 BEGIN/COMMIT/ROLLBACK
+            # 避免手动 BEGIN 与 Python 隐式事务冲突导致 OperationalError
+            self._db = connection = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
+            try:
+                connection.execute("PRAGMA journal_mode=WAL")
+                with connection:
+                    connection.execute("BEGIN")
+                    self._init_tables()
+            except Exception:
+                connection.close()
+                self._db = None
+                raise
+            # 迁移单独一个事务，失败不影响建表
+            try:
+                self._migrate_per_group_data()
+            except Exception as error:
+                # 迁移失败不应阻塞加载，记录错误后继续
+                logging.getLogger(__name__).error(f"数据迁移失败: {error}")
+            return migrated_from
 
     def close(self) -> None:
         """关闭数据库连接（同步，由 asyncio.to_thread 调用）。"""
-        if self._db:
-            self._db.close()
-            self._db = None
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     @property
     def is_open(self) -> bool:
@@ -83,9 +207,9 @@ class AsyncDatabase:
         """线程安全地执行 SQL 并返回 fetchall 结果。"""
 
         def _do() -> list[tuple[Any, ...]]:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 cursor = self._db.execute(sql, params)
                 return cursor.fetchall()
 
@@ -97,9 +221,9 @@ class AsyncDatabase:
         """线程安全地执行 SQL 并返回 fetchone 结果。"""
 
         def _do() -> tuple[Any, ...] | None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 cursor = self._db.execute(sql, params)
                 return cursor.fetchone()
 
@@ -111,9 +235,9 @@ class AsyncDatabase:
         """线程安全地执行 SQL 并提交（单语句事务）。"""
 
         def _do() -> None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 self._db.execute("BEGIN")
                 self._db.execute(sql, params)
                 self._db.execute("COMMIT")
@@ -126,9 +250,9 @@ class AsyncDatabase:
         """线程安全地执行 UPDATE/DELETE 并返回影响行数（单语句事务）。"""
 
         def _do() -> int:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 self._db.execute("BEGIN")
                 cursor = self._db.execute(sql, params)
                 self._db.execute("COMMIT")
@@ -140,9 +264,9 @@ class AsyncDatabase:
         """线程安全地提交事务。"""
 
         def _do() -> None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 self._db.execute("COMMIT")
 
         await asyncio.to_thread(_do)
@@ -153,9 +277,9 @@ class AsyncDatabase:
         """线程安全地执行多条 SQL 并提交（多语句事务）。"""
 
         def _do() -> None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 self._db.execute("BEGIN")
                 for params in params_seq:
                     self._db.execute(sql, params)
@@ -173,9 +297,9 @@ class AsyncDatabase:
        抛出 _Rollback 时回滚并返回 None（不视为错误）。
         """
         def _do() -> Any:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
             with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
                 try:
                     self._db.execute("BEGIN")
                     cursor = self._db.cursor()
@@ -299,6 +423,7 @@ class AsyncDatabase:
             )
             """
         )
+        self._init_group_rules_table()
 
         # 迁移：添加投喂数量列（批量投喂记录）
         feed_record_columns = {
@@ -341,7 +466,65 @@ class AsyncDatabase:
                     (self._serialize_admin_list(admins), gid),
                 )
 
+        if "qq_admin_management_override" not in feed_group_columns:
+            self._db.execute(
+                """
+                ALTER TABLE feed_groups ADD COLUMN qq_admin_management_override INTEGER
+                CHECK (qq_admin_management_override IN (0, 1))
+                """
+            )
+            if "qq_admin_management" in feed_group_columns:
+                self._db.execute(
+                    "UPDATE feed_groups SET qq_admin_management_override = 1 WHERE qq_admin_management = 1"
+                )
+
+        if "authorization_suspended" not in feed_group_columns:
+            self._db.execute(
+                """
+                ALTER TABLE feed_groups ADD COLUMN authorization_suspended INTEGER NOT NULL DEFAULT 0
+                CHECK (authorization_suspended IN (0, 1))
+                """
+            )
+
         self._migrate_group_enabled_authorization()
+
+    def _init_group_rules_table(self) -> None:
+        """迁移旧的上限字段和静默模式，保留已有群的规则。"""
+        assert self._db is not None
+        columns = {column[1]: column for column in self._db.execute("PRAGMA table_info(feed_group_rules)")}
+        legacy_fields = {}
+        if LEGACY_SIGN_CAP_KEY in columns:
+            legacy_fields["max_sign_points"] = LEGACY_SIGN_CAP_KEY
+        if "mute_commands" in columns and columns["mute_commands"][3] == 1:
+            legacy_fields["mute_commands"] = "NULLIF(mute_commands, 0)"
+        if legacy_fields:
+            self._db.execute("ALTER TABLE feed_group_rules RENAME TO feed_group_rules_legacy")
+
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS feed_group_rules (
+                group_id TEXT PRIMARY KEY,
+                base_points INTEGER,
+                consecutive_bonus INTEGER,
+                max_sign_points INTEGER,
+                initial_satiety REAL,
+                satiety_decay_rate REAL,
+                seek_feed_threshold REAL,
+                seek_feed_cooldown REAL,
+                quiet_hours TEXT,
+                mute_commands INTEGER CHECK (mute_commands IN (0, 1))
+            )
+            """
+        )
+        if legacy_fields:
+            copied_columns = ", ".join(legacy_fields.get(field, field) for field in _GROUP_RULE_FIELDS)
+            self._db.execute(
+                f"""
+                INSERT INTO feed_group_rules (group_id, {_GROUP_RULE_COLUMNS})
+                SELECT group_id, {copied_columns} FROM feed_group_rules_legacy
+                """
+            )
+            self._db.execute("DROP TABLE feed_group_rules_legacy")
 
     def _migrate_group_enabled_authorization(self) -> None:
         """一次性将旧版 enabled 占位值迁移为真实群授权状态。"""
@@ -490,28 +673,16 @@ class AsyncDatabase:
         return user_id
 
     async def ensure_user(self, user_id: str, nickname: str, group_id: str = "") -> None:
-        """确保用户存在于数据库中。per_group 模式下按群隔离。"""
+        """按群隔离地创建成员，更新已有成员的非空昵称。"""
         uid = self.user_key(user_id, group_id)
-        row = await self.fetchone(
-            "SELECT 1 FROM users WHERE user_id = ?",
-            (uid,),
+        await self.execute_commit(
+            """
+            INSERT INTO users (user_id, nickname, created_at) VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET nickname = excluded.nickname
+            WHERE excluded.nickname != '' AND users.nickname != excluded.nickname
+            """,
+            (uid, nickname, time.time()),
         )
-        if row is None:
-            await self.execute_commit(
-                """
-                INSERT INTO users (user_id, nickname, points, total_sign_days,
-                                   consecutive_sign_days, last_sign_time,
-                                   total_feed_count, created_at)
-                VALUES (?, ?, 0, 0, 0, 0, 0, ?)
-                """,
-                (uid, nickname, time.time()),
-            )
-        elif nickname:
-            # 更新昵称
-            await self.execute_commit(
-                "UPDATE users SET nickname = ? WHERE user_id = ? AND nickname != ?",
-                (nickname, uid, nickname),
-            )
 
     # ---- 插件设置（键值存储） ----
 
@@ -532,74 +703,181 @@ class AsyncDatabase:
             (key, value),
         )
 
-    async def apply_satiety_decay_batch(self, decay_rate: float) -> None:
-        """批量应用所有群的饱食度衰减（基于时间差），单条 SQL 高效完成。"""
-        now = time.time()
-
-        def _do() -> None:
-            if self._db is None:
-                raise RuntimeError("数据库未初始化")
-            with self._lock:
-                self._db.execute("BEGIN")
-                self._db.execute(
-                    """
-                    UPDATE feed_groups
-                    SET satiety = MAX(0.0, satiety - (? * (? - last_decay_time) / 3600.0)),
-                        last_decay_time = ?
-                    WHERE satiety > 0 AND last_decay_time > 0
-                    """,
-                    (decay_rate, now, now),
-                )
-                # 兜底：将 last_decay_time=0 的记录初始化为当前时间，避免下次大量衰减
-                self._db.execute(
-                    "UPDATE feed_groups SET last_decay_time = ? WHERE last_decay_time = 0 AND satiety >= 0",
-                    (now,),
-                )
-                self._db.execute("COMMIT")
-
-        await asyncio.to_thread(_do)
-
-    async def get_satiety(self, group_id: str, config: FeedBotConfig) -> float:
-        """获取群饱食度（含衰减补偿，但不写回数据库）。如果群未初始化则自动创建记录。"""
-        def _get_satiety_tx(cursor: Any) -> float:
-            now = time.time()
-            cursor.execute(
-                "SELECT satiety, last_decay_time FROM feed_groups WHERE group_id = ?",
-                (group_id,),
+    async def get_sign_points_override(self) -> int | None:
+        override = await self.get_setting("sign_base_points")
+        if override is None:
+            return None
+        try:
+            points = int(override)
+        except ValueError as error:
+            raise ValueError(f"数据库设置 sign_base_points 不是整数：{override!r}") from error
+        if not 0 <= points <= MAX_SIGN_BASE_POINTS:
+            raise ValueError(
+                f"数据库设置 sign_base_points 超出允许范围：{points}，应在 0-{MAX_SIGN_BASE_POINTS} 之间"
             )
-            row = cursor.fetchone()
-            if row is None:
-                # 群未初始化饱食度，自动创建记录并写入初始值
-                initial = config.bot_attr.initial_satiety
-                cursor.execute(
-                    """
-                    INSERT INTO feed_groups (group_id, enabled, satiety, last_seek_feed_time, last_decay_time, created_at)
-                    VALUES (?, 0, ?, 0, ?, ?)
-                    """,
-                    (group_id, initial, now, now),
-                )
-                return initial
+        return points
 
-            satiety, last_decay_time = row[0], row[1]
-            if satiety < 0:
-                # 群记录可能仅用于保存管理员，此时在同一事务内初始化饱食度，避免覆盖并发设置
-                initial = config.bot_attr.initial_satiety
-                cursor.execute(
-                    "UPDATE feed_groups SET satiety = ?, last_decay_time = ? WHERE group_id = ?",
-                    (initial, now, group_id),
-                )
-                return initial
+    async def resolve_sign_base_points(self, configured_points: int) -> int:
+        override = await self.get_sign_points_override()
+        return configured_points if override is None else override
 
-            # 补偿衰减（仅计算，不写回；写回由衰减循环统一负责）
-            if last_decay_time > 0:
-                hours_elapsed = (now - last_decay_time) / 3600.0
-                satiety = max(
-                    0.0,
-                    satiety - hours_elapsed * config.bot_attr.satiety_decay_rate,
-                )
-            return satiety
+    async def get_default_sign_config(self) -> SignConfig:
+        config = self.config.sign
+        return config.model_copy(update={"base_points": await self.resolve_sign_base_points(config.base_points)})
 
-        return await self.run_in_transaction(_get_satiety_tx)
+    async def get_sign_config(self, group_id: str) -> SignConfig:
+        """群签到覆盖优先于全局 QQ 指令和 TOML。"""
+        if not group_id:
+            return await self.get_default_sign_config()
+        rules = await self.get_group_rules(group_id)
+        defaults = await self.get_default_sign_config() if rules.base_points is None else self.config.sign
+        return rules.apply_sign(defaults)
+
+    async def set_sign_base_points(self, points: int) -> None:
+        if not 0 <= points <= MAX_SIGN_BASE_POINTS:
+            raise ValueError(f"签到基础积分必须在 0-{MAX_SIGN_BASE_POINTS:,} 之间")
+        await self.set_setting("sign_base_points", str(points))
+
+    async def clear_sign_points_override(self) -> None:
+        await self.execute_commit("DELETE FROM plugin_settings WHERE key = 'sign_base_points'")
+
+    async def adjust_user_points(self, user_id: str, group_id: str, amount: int) -> None:
+        def _adjust(cursor: sqlite3.Cursor) -> None:
+            cursor.execute(
+                """
+                INSERT INTO users (user_id, points, created_at) VALUES (?, MAX(0, ?), ?)
+                ON CONFLICT(user_id) DO UPDATE SET points = MAX(0, users.points + ?)
+                """,
+                (self.user_key(user_id, group_id), amount, time.time(), amount),
+            )
+
+        await self.run_in_transaction(_adjust)
+
+    async def reset_user_sign(self, user_id: str, group_id: str) -> bool:
+        rowcount = await self.execute_rowcount(
+            """
+            UPDATE users SET total_sign_days = 0, consecutive_sign_days = 0, last_sign_time = 0
+            WHERE user_id = ?
+            """,
+            (self.user_key(user_id, group_id),),
+        )
+        return rowcount > 0
+
+    async def get_group_rules(self, group_id: str) -> GroupRuleOverrides:
+        row = await self.fetchone(f"SELECT {_GROUP_RULE_COLUMNS} FROM feed_group_rules WHERE group_id = ?", (group_id,))
+        if row is None:
+            return GroupRuleOverrides()
+        values = dict(zip(_GROUP_RULE_FIELDS, row, strict=True))
+        if values["mute_commands"] is not None:
+            values["mute_commands"] = bool(values["mute_commands"])
+        return GroupRuleOverrides.model_validate(values)
+
+    async def save_group_rules(self, group_id: str, rules: GroupRuleOverrides) -> None:
+        """替换本群覆盖值；变更衰减率前先按旧规则结算。"""
+        def _save(cursor: sqlite3.Cursor) -> None:
+            row = cursor.execute(
+                "SELECT satiety_decay_rate FROM feed_group_rules WHERE group_id = ?", (group_id,)
+            ).fetchone()
+            default_rate = self.config.bot_attr.satiety_decay_rate
+            old_rate = row[0] if row is not None and row[0] is not None else default_rate
+            new_rate = rules.satiety_decay_rate if rules.satiety_decay_rate is not None else default_rate
+            if old_rate != new_rate:
+                self._settle_satiety(cursor, group_id=group_id)
+            if not rules.model_dump(exclude_none=True):
+                cursor.execute("DELETE FROM feed_group_rules WHERE group_id = ?", (group_id,))
+                return
+            cursor.execute(
+                f"""
+                INSERT INTO feed_group_rules (group_id, {_GROUP_RULE_COLUMNS})
+                VALUES (:group_id, {_GROUP_RULE_PLACEHOLDERS})
+                ON CONFLICT(group_id) DO UPDATE SET {_GROUP_RULE_UPDATES}
+                """,
+                {"group_id": group_id, **rules.model_dump()},
+            )
+
+        await self.run_in_transaction(_save)
+
+    async def should_ignore_group_commands(self, group_id: str) -> bool:
+        [(suspended, mute_override, quiet_override)] = await self.execute(
+            """
+            SELECT feed_groups.authorization_suspended, feed_group_rules.mute_commands, feed_group_rules.quiet_hours
+            FROM (SELECT ? AS group_id) AS target
+            LEFT JOIN feed_groups USING (group_id)
+            LEFT JOIN feed_group_rules USING (group_id)
+            """,
+            (group_id,),
+        )
+        if suspended:
+            return True
+        defaults = self.config.bot_attr
+        mute_commands = defaults.mute_commands if mute_override is None else bool(mute_override)
+        period = defaults.quiet_hours if quiet_override is None else quiet_override
+        return mute_commands and in_quiet_hours(period)
+
+    def _settle_satiety(self, cursor: sqlite3.Cursor, *, group_id: str | None = None) -> None:
+        params: Dict[str, Any] = {"now": time.time(), "default_rate": self.config.bot_attr.satiety_decay_rate}
+        where = "satiety >= 0 AND last_decay_time < :now"
+        if group_id is not None:
+            where += " AND group_id = :group_id"
+            params["group_id"] = group_id
+        cursor.execute(
+            f"UPDATE feed_groups SET satiety = {_SATIETY_AFTER_DECAY}, last_decay_time = :now WHERE {where}",
+            params,
+        )
+
+    async def apply_satiety_decay_batch(self) -> None:
+        """按各群当前的衰减率批量结算饱食度。"""
+        await self.run_in_transaction(self._settle_satiety)
+
+    async def reload_config(self, config: FeedBotConfig) -> None:
+        """热更新全局默认衰减率前，先结算各群已过去的时间。"""
+        def _reload() -> None:
+            with self._lock:
+                if self._db is None:
+                    raise RuntimeError("数据库未初始化")
+                if self.config.bot_attr.satiety_decay_rate != config.bot_attr.satiety_decay_rate:
+                    self._settle_satiety(self._db.cursor())
+                self.config = config
+
+        await asyncio.to_thread(_reload)
+
+    def get_satiety_in_transaction(
+        self, cursor: sqlite3.Cursor, group_id: str, now: float, *, initialize: bool = False
+    ) -> float:
+        """在调用者的事务中读取含衰减的饱食度，已有值不写回。"""
+        attr = self.config.bot_attr
+        row = cursor.execute(
+            f"SELECT {_SATIETY_AFTER_DECAY} FROM feed_groups WHERE group_id = :group_id AND satiety >= 0",
+            {"group_id": group_id, "now": now, "default_rate": attr.satiety_decay_rate},
+        ).fetchone()
+        if row is not None:
+            return row[0]
+
+        initial_override = cursor.execute(
+            "SELECT initial_satiety FROM feed_group_rules WHERE group_id = ?", (group_id,)
+        ).fetchone()
+        if initial_override is None or initial_override[0] is None:
+            initial = attr.initial_satiety
+        else:
+            initial = initial_override[0]
+        if initialize:
+            cursor.execute(
+                """
+                INSERT INTO feed_groups (group_id, enabled, satiety, last_decay_time, created_at)
+                VALUES (?, 0, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    satiety = excluded.satiety, last_decay_time = excluded.last_decay_time
+                """,
+                (group_id, initial, now, now),
+            )
+        return initial
+
+    async def get_satiety(self, group_id: str, *, initialize: bool = True) -> float:
+        """读取群饱食度，可选择是否初始化尚未记录饱食度的群。"""
+        def _get_satiety(cursor: sqlite3.Cursor) -> float:
+            return self.get_satiety_in_transaction(cursor, group_id, time.time(), initialize=initialize)
+
+        return await self.run_in_transaction(_get_satiety)
 
     async def set_satiety(self, value: float, group_id: str) -> None:
         """设置群饱食度（钳位到 0-100）。"""
@@ -613,6 +891,53 @@ class AsyncDatabase:
             """,
             (group_id, value, now, now, value, now),
         )
+
+    async def add_shop_item(
+        self, name: str, price: int, satiety_bonus: float, *, group_id: str = "",
+        emoji: str = "", description: str = "", created_by: str,
+    ) -> bool:
+        scope = "group" if group_id else "global"
+
+        def _add(cursor: sqlite3.Cursor) -> bool:
+            cursor.execute(
+                """
+                INSERT INTO shop_items (name, emoji, description, price, scope, group_id,
+                                        is_on_sale, satiety_bonus, created_by, created_at)
+                SELECT ?, ?, ?, ?, ?, ?, 1, ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM shop_items WHERE name = ? AND scope = ? AND group_id = ? AND is_on_sale = 1
+                )
+                """,
+                (name, emoji, description, price, scope, group_id, satiety_bonus, created_by, time.time(),
+                 name, scope, group_id),
+            )
+            return cursor.rowcount > 0
+
+        return await self.run_in_transaction(_add)
+
+    async def archive_shop_item(self, name: str, group_id: str = "", *, item_id: int | None = None) -> bool:
+        scope = "group" if group_id else "global"
+        rowcount = await self.execute_rowcount(
+            """
+            UPDATE shop_items SET is_on_sale = 0 WHERE name = ? AND scope = ? AND group_id = ?
+              AND (? IS NULL OR (item_id = ? AND is_on_sale = 1))
+            """,
+            (name, scope, group_id, item_id, item_id),
+        )
+        return rowcount > 0
+
+    async def set_item_satiety(
+        self, name: str, value: float, group_id: str = "", *, item_id: int | None = None,
+    ) -> bool:
+        scope = "group" if group_id else "global"
+        rowcount = await self.execute_rowcount(
+            """
+            UPDATE shop_items SET satiety_bonus = ? WHERE name = ? AND scope = ? AND group_id = ?
+              AND is_on_sale = 1 AND (? IS NULL OR item_id = ?)
+            """,
+            (value, name, scope, group_id, item_id, item_id),
+        )
+        return rowcount > 0
 
     async def find_shop_item(self, item_name: str, group_id: str) -> dict[str, Any] | None:
         """查找道具：优先本群专属，其次全局。"""
@@ -687,9 +1012,57 @@ class AsyncDatabase:
     async def get_enabled_group_ids(self) -> set[str]:
         """获取数据库中已启用的群号。"""
         rows = await self.execute(
-            "SELECT group_id FROM feed_groups WHERE enabled = 1 AND group_id != ''"
+            "SELECT group_id FROM feed_groups WHERE enabled = 1 AND authorization_suspended = 0 AND group_id != ''"
         )
         return {str(row[0]) for row in rows}
+
+    async def set_group_authorization_suspended(self, group_id: str, suspended: bool) -> bool:
+        """停用或恢复已授权的群，不更改已保存的群权限。"""
+        changed = await self.execute_rowcount(
+            "UPDATE feed_groups SET authorization_suspended = ? WHERE group_id = ? AND enabled = 1",
+            (suspended, group_id),
+        )
+        return changed > 0
+
+    async def qq_admin_management_enabled(self, group_id: str) -> bool:
+        row = await self.fetchone(
+            """
+            SELECT 1 FROM feed_groups
+            WHERE group_id = ? AND enabled = 1 AND authorization_suspended = 0
+                AND COALESCE(qq_admin_management_override, ?) = 1
+            """,
+            (group_id, self.config.filter.qq_admin_management),
+        )
+        return row is not None
+
+    async def set_qq_admin_management(self, group_id: str, allowed: bool | None) -> bool:
+        changed = await self.execute_rowcount(
+            """
+            UPDATE feed_groups SET qq_admin_management_override = ?
+            WHERE group_id = ? AND enabled = 1 AND authorization_suspended = 0
+            """,
+            (allowed, group_id),
+        )
+        return changed > 0
+
+    async def list_groups(self) -> List[Tuple[str, bool, bool, List[str], bool | None]]:
+        rows = await self.execute(
+            """
+            SELECT group_id, enabled, authorization_suspended, group_admin_users, qq_admin_management_override
+            FROM feed_groups WHERE group_id != ''
+            UNION ALL
+            SELECT group_id, 0, 0, '', NULL FROM feed_group_rules
+            WHERE NOT EXISTS (SELECT 1 FROM feed_groups WHERE feed_groups.group_id = feed_group_rules.group_id)
+            ORDER BY group_id
+            """
+        )
+        return [
+            (
+                group_id, bool(enabled) and not suspended, bool(suspended), self._parse_admin_str(admins),
+                None if qq_override is None else bool(qq_override),
+            )
+            for group_id, enabled, suspended, admins, qq_override in rows
+        ]
 
     async def set_group_admins(self, group_id: str, admins: list[str]) -> None:
         """设置群的管理员列表（覆盖写入）。若群记录不存在则创建。"""
@@ -704,25 +1077,50 @@ class AsyncDatabase:
             (group_id, raw, now, raw),
         )
 
-    async def add_group_admin(self, group_id: str, user_id: str) -> None:
-        """追加群管理员。若群记录不存在则创建。"""
-        admins = await self.get_group_admins(group_id)
-        if user_id not in admins:
-            admins.append(user_id)
-            await self.set_group_admins(group_id, admins)
+    async def add_group_admin(self, group_id: str, user_id: str) -> bool:
+        """追加群管理员，若群已停用则拒绝授权。"""
+        return await self._change_group_admin(group_id, user_id, grant=True)
 
-    async def remove_group_admin(self, group_id: str, user_id: str) -> None:
+    async def remove_group_admin(self, group_id: str, user_id: str) -> bool:
         """移除群管理员。"""
-        admins = await self.get_group_admins(group_id)
-        if user_id in admins:
+        return await self._change_group_admin(group_id, user_id, grant=False)
+
+    async def _change_group_admin(self, group_id: str, user_id: str, *, grant: bool) -> bool:
+        def _change(cursor: sqlite3.Cursor) -> bool:
+            cursor.execute(
+                "SELECT group_admin_users, authorization_suspended FROM feed_groups WHERE group_id = ?",
+                (group_id,),
+            )
+            row = cursor.fetchone()
+            admins = self._parse_admin_str(row[0]) if row else []
+            if grant:
+                if row is not None and row[1]:
+                    return False
+                if user_id not in admins:
+                    admins.append(user_id)
+                cursor.execute(
+                    """
+                    INSERT INTO feed_groups (group_id, enabled, group_admin_users, created_at) VALUES (?, 1, ?, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET enabled = 1, group_admin_users = excluded.group_admin_users
+                    """,
+                    (group_id, self._serialize_admin_list(admins), time.time()),
+                )
+                return True
+            if user_id not in admins:
+                return False
             admins.remove(user_id)
-            await self.set_group_admins(group_id, admins)
+            cursor.execute(
+                "UPDATE feed_groups SET group_admin_users = ? WHERE group_id = ?",
+                (self._serialize_admin_list(admins), group_id),
+            )
+            return True
+
+        return await self.run_in_transaction(_change)
 
     async def initialize_group_admins_from_config(self, config: FeedBotConfig) -> None:
-        """使用 config.toml 初始化数据库中尚不存在的授权群。
+        """使用 config.toml 初始化尚未授权的群。
 
-        数据库是运行时授权的唯一来源。配置只负责初始化新群，不能覆盖
-        已经通过授权或取消授权指令修改过的群管理员列表。
+        已授权群（包括已停用群）保留数据库中的状态和管理员列表。
         """
         for item in config.filter.group_admins:
             gid = item.gid()

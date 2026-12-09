@@ -1,7 +1,12 @@
+from datetime import datetime
 from importlib import util
 from pathlib import Path
-import sys
+from types import SimpleNamespace
 from typing import Any
+
+import asyncio
+import sys
+import time
 
 import pytest
 
@@ -26,9 +31,11 @@ def _load_plugin_package() -> None:
 _load_plugin_package()
 
 config_module = __import__(f"{PACKAGE_NAME}.config", fromlist=["*"])
+group_rules_module = __import__(f"{PACKAGE_NAME}.group_rules", fromlist=["*"])
 loops_module = __import__(f"{PACKAGE_NAME}.loops", fromlist=["*"])
 
 FeedBotConfig = config_module.FeedBotConfig
+GroupRuleOverrides = group_rules_module.GroupRuleOverrides
 LoopTasksMixin = loops_module.LoopTasksMixin
 
 
@@ -100,8 +107,11 @@ class FakePluginConfig:
 
 
 class FakeChat:
+    def __init__(self) -> None:
+        self.streams = [{"group_id": "group", "session_id": "stream"}]
+
     async def get_group_streams(self) -> list[dict[str, str]]:
-        return [{"group_id": "group", "session_id": "stream"}]
+        return self.streams
 
 
 class FakeSend:
@@ -126,16 +136,25 @@ class FakeContext:
 class FakeDatabase:
     is_open = True
 
-    async def get_satiety(self, group_id: str, config: FeedBotConfig) -> float:
-        del group_id, config
+    def __init__(self) -> None:
+        self.rules: dict[str, GroupRuleOverrides] = {}
+        self.last_reminder: dict[str, float] = {}
+        self.reminders: list[str] = []
+
+    async def get_group_rules(self, group_id: str) -> GroupRuleOverrides:
+        return self.rules.get(group_id, GroupRuleOverrides())
+
+    async def get_satiety(self, group_id: str) -> float:
+        del group_id
         return 10.0
 
-    async def fetchone(self, query: str, params: tuple[str]) -> tuple[int]:
-        del query, params
-        return (0,)
+    async def fetchone(self, query: str, params: tuple[str]) -> tuple[float]:
+        del query
+        return (self.last_reminder.get(params[0], 0.0),)
 
     async def execute_commit(self, query: str, params: tuple[float, str]) -> None:
-        del query, params
+        del query
+        self.reminders.append(params[1])
 
 
 class LoopHarness(LoopTasksMixin):
@@ -204,3 +223,73 @@ async def test_seek_feed_supports_new_and_old_sdk(
         assert llm.calls[0]["model"] == ""
     else:
         assert "task_name" not in llm.calls[0]
+
+
+@pytest.mark.asyncio
+async def test_seek_feed_respects_each_groups_hours_threshold_and_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = LoopHarness()
+    harness.config.llm.enabled = False
+    harness.config.bot_attr.quiet_hours = "23:00-08:00"
+    harness.config.bot_attr.seek_feed_threshold = 5
+    harness.config.bot_attr.seek_feed_messages = ["来投喂吧"]
+    monkeypatch.setattr(group_rules_module, "datetime", SimpleNamespace(now=lambda: datetime(2026, 12, 4, 1)))
+
+    harness.db.rules = {
+        "quiet": GroupRuleOverrides(seek_feed_threshold=20),
+        "threshold": GroupRuleOverrides(quiet_hours="", seek_feed_threshold=0),
+        "cooldown": GroupRuleOverrides(quiet_hours="", seek_feed_threshold=20, seek_feed_cooldown=60),
+        "eligible": GroupRuleOverrides(quiet_hours="", seek_feed_threshold=20, seek_feed_cooldown=0),
+    }
+    harness.db.last_reminder = {"cooldown": time.time(), "eligible": time.time()}
+    harness.ctx.chat.streams = [{"group_id": name, "session_id": name} for name in harness.db.rules]
+
+    await asyncio.wait_for(harness._seek_feed_loop(), timeout=1)
+
+    assert harness.ctx.send.messages == [("来投喂吧", "eligible")]
+    assert harness.db.reminders == ["eligible"]
+
+
+@pytest.mark.asyncio
+async def test_seek_feed_does_not_send_if_quiet_hours_begin_while_generating(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = LoopHarness()
+    harness.config.bot_attr.quiet_hours = "23:00-08:00"
+    now = datetime(2026, 12, 4, 22, 59)
+    monkeypatch.setattr(group_rules_module, "datetime", SimpleNamespace(now=lambda: now))
+
+    async def generate(**kwargs: Any) -> dict[str, str]:
+        nonlocal now
+        now = now.replace(hour=23, minute=0)
+        harness._running = False
+        return {"response": "来投喂吧"}
+
+    monkeypatch.setattr(harness, "_generate_llm", generate)
+    await asyncio.wait_for(harness._seek_feed_loop(), timeout=1)
+
+    assert harness.ctx.send.messages == []
+    assert harness.db.reminders == []
+
+
+@pytest.mark.parametrize("during_generation", [False, True], ids=["before-check", "while-generating"])
+@pytest.mark.asyncio
+async def test_seek_feed_skips_suspended_group(
+    monkeypatch: pytest.MonkeyPatch, during_generation: bool
+) -> None:
+    harness = LoopHarness()
+    harness.config.bot_attr.quiet_hours = ""
+    harness.ctx.chat.streams.append({"group_id": "other", "session_id": "other-stream"})
+    suspended = set() if during_generation else {"group"}
+    generation_calls = 0
+
+    async def generate(**kwargs: Any) -> dict[str, str]:
+        nonlocal generation_calls
+        generation_calls += 1
+        suspended.add("group")
+        return {"response": "来投喂吧"}
+
+    monkeypatch.setattr(harness, "_is_group_enabled", lambda group_id: group_id not in suspended)
+    monkeypatch.setattr(harness, "_generate_llm", generate)
+    await asyncio.wait_for(harness._seek_feed_loop(), timeout=1)
+
+    assert generation_calls == (2 if during_generation else 1)
+    assert harness.ctx.send.messages == [("来投喂吧", "other-stream")]
+    assert harness.db.reminders == ["other"]

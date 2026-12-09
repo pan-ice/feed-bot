@@ -10,17 +10,18 @@ from typing import Any
 import asyncio
 
 from maibot_sdk import MaiBotPlugin
+from tomlkit.exceptions import TOMLKitError
 
-from .commands_admin import AdminCommandsMixin
 from .commands_user import UserCommandsMixin
 from .config import FeedBotConfig
-from .db import AsyncDatabase
+from .config_file import FeedConfigFile
+from .db import DB_FILENAME, LEGACY_DB_PATH, AsyncDatabase
 from .loops import LoopTasksMixin
-from .utils import DATA_DIR
+from .webui_api import FeedWebUIMixin
 
 
 class FeedBotPlugin(
-    MaiBotPlugin, UserCommandsMixin, AdminCommandsMixin, LoopTasksMixin
+    MaiBotPlugin, UserCommandsMixin, FeedWebUIMixin, LoopTasksMixin
 ):
     """投喂插件：签到积分+商店道具+投喂Bot+定时求投喂。"""
 
@@ -28,7 +29,7 @@ class FeedBotPlugin(
 
     def __init__(self) -> None:
         super().__init__()
-        self.db = AsyncDatabase()
+        self.config_file = FeedConfigFile()
         self._running: bool = False
         self._decay_task: asyncio.Task | None = None  # type: ignore[type-arg]
         self._seek_feed_task: asyncio.Task | None = None  # type: ignore[type-arg]
@@ -38,12 +39,20 @@ class FeedBotPlugin(
 
     async def on_load(self) -> None:
         """插件加载时初始化数据目录和数据库。"""
-        import os
-        os.makedirs(DATA_DIR, exist_ok=True)
+        await self._localize_config_file()
 
-        # 配置在 on_load 时才可用，此时传给 db
-        self.db.config = self.config
-        await asyncio.to_thread(self.db.open)
+        paths = getattr(self.ctx, "paths", None)
+        if paths is None or not paths.data_dir.is_absolute():
+            db_path = LEGACY_DB_PATH
+            self.ctx.logger.warning("当前宿主未提供插件持久化目录，投喂继续使用旧库：%s", db_path)
+            legacy_path = None
+        else:
+            db_path = paths.data_dir / DB_FILENAME
+            legacy_path = LEGACY_DB_PATH
+        self.db = AsyncDatabase(db_path, self.config)
+        migrated_from = await asyncio.to_thread(self.db.open, legacy_path=legacy_path)
+        if migrated_from is not None:
+            self.ctx.logger.info("投喂数据库已迁移到 %s，旧库保留在 %s", db_path, migrated_from)
 
         # 配置只初始化新群，运行时群授权从数据库恢复
         await self.db.initialize_group_admins_from_config(self.config)
@@ -54,6 +63,12 @@ class FeedBotPlugin(
         self._seek_feed_task = asyncio.create_task(self._seek_feed_loop())
 
         self.ctx.logger.info("投喂插件已加载")
+
+    async def _localize_config_file(self) -> None:
+        try:
+            await asyncio.to_thread(self.config_file.localize)
+        except (OSError, ValueError, TOMLKitError) as error:
+            self.ctx.logger.warning("无法写入投喂配置的中文说明：%s", error)
 
     async def _cancel_tasks(self) -> None:
         """取消并等待后台任务结束。"""
@@ -66,7 +81,7 @@ class FeedBotPlugin(
             self._seek_feed_task.cancel()
             tasks.append(self._seek_feed_task)
             self._seek_feed_task = None
-        # 等待任务实际结束，避免关闭数据库时仍在操作
+        # 等待后台循环退出，已派发的 SQLite 操作由数据库连接锁保护
         for t in tasks:
             try:
                 await t
@@ -77,7 +92,8 @@ class FeedBotPlugin(
         """插件卸载时关闭数据库连接和后台任务。"""
         self._running = False
         await self._cancel_tasks()
-        await asyncio.to_thread(self.db.close)
+        if hasattr(self, "db"):
+            await asyncio.to_thread(self.db.close)
         self.ctx.logger.info("投喂插件已卸载")
 
     async def on_config_update(
@@ -87,6 +103,7 @@ class FeedBotPlugin(
         if scope != "self":
             return
 
+        await self.db.reload_config(self.config)
         # 配置只初始化新增群，不能覆盖数据库中的运行时授权
         await self.db.initialize_group_admins_from_config(self.config)
         self._enabled_groups = await self.db.get_enabled_group_ids()
@@ -98,6 +115,7 @@ class FeedBotPlugin(
         if self._running and self.db.is_open:
             self._decay_task = asyncio.create_task(self._attr_decay_loop())
             self._seek_feed_task = asyncio.create_task(self._seek_feed_loop())
+        await self._localize_config_file()
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,219 @@
+{
+  "schema_version": 2,
+  "required_capabilities": ["custom_pages", "structured_arguments"],
+  "pages": [
+    {
+      "id": "feed-studio",
+      "title": "投喂管理",
+      "description": "群状态与独立规则、商店、成员记录、群授权和基础配置",
+      "placement": "sidebar",
+      "icon": "settings",
+      "mode": "custom",
+      "entry": "webui/index.html",
+      "layout": "viewport",
+      "queries": {
+        "info": {"api": "feed_webui_info"},
+        "settings": {"api": "feed_webui_settings"},
+        "group": {
+          "api": "feed_webui_group",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "history_page": {"type": "integer", "minimum": 0, "maximum": 100000}
+          }
+        },
+        "shop": {
+          "api": "feed_webui_shop",
+          "parameters": {
+            "group_id": {"type": "string", "max_length": 128},
+            "page": {"type": "integer", "minimum": 0, "maximum": 100000},
+            "show_archived": {"type": "boolean"}
+          }
+        },
+        "member": {
+          "api": "feed_webui_member",
+          "parameters": {
+            "user_id": {"type": "string", "required": true, "max_length": 128},
+            "group_id": {"type": "string", "max_length": 128},
+            "bag_page": {"type": "integer", "minimum": 0, "maximum": 100000},
+            "history_page": {"type": "integer", "minimum": 0, "maximum": 100000}
+          }
+        }
+      },
+      "actions": {
+        "save_group_rules": {
+          "api": "feed_webui_save_group_rules",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "overrides": {
+              "type": "object",
+              "required": true,
+              "properties": {
+                "base_points": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                "consecutive_bonus": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+                "max_sign_points": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+                "initial_satiety": {"type": "number", "minimum": 0, "maximum": 100},
+                "satiety_decay_rate": {"type": "number", "minimum": 0},
+                "seek_feed_threshold": {"type": "number", "minimum": 0, "maximum": 100},
+                "seek_feed_cooldown": {"type": "number", "minimum": 0},
+                "quiet_hours": {"type": "string", "max_length": 64},
+                "mute_commands": {"type": "boolean"}
+              }
+            }
+          }
+        },
+        "save_settings": {
+          "api": "feed_webui_save_settings",
+          "confirmation": "将更改写入投喂插件的 config.toml。修改签到基础积分会清除旧覆盖。",
+          "parameters": {
+            "revision": {"type": "string", "required": true, "max_length": 64},
+            "apply_sign_default": {"type": "boolean"},
+            "settings": {
+              "type": "object",
+              "required": true,
+              "properties": {
+                "admin": {
+                  "type": "object",
+                  "properties": {
+                    "admin_users": {"type": "array", "max_items": 200, "items": {"type": "string", "max_length": 128}}
+                  }
+                },
+                "sign": {
+                  "type": "object",
+                  "properties": {
+                    "base_points": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                    "consecutive_bonus": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+                    "max_sign_points": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+                  }
+                },
+                "bot_attr": {
+                  "type": "object",
+                  "properties": {
+                    "initial_satiety": {"type": "number", "minimum": 0, "maximum": 100},
+                    "satiety_decay_rate": {"type": "number", "minimum": 0},
+                    "seek_feed_threshold": {"type": "number", "minimum": 0, "maximum": 100},
+                    "seek_feed_cooldown": {"type": "number", "minimum": 0},
+                    "quiet_hours": {"type": "string", "max_length": 64},
+                    "mute_commands": {"type": "boolean"},
+                    "seek_feed_messages": {"type": "array", "max_items": 200, "items": {"type": "string", "max_length": 1000}}
+                  }
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "qq_admin_management": {"type": "boolean"},
+                    "group_admins": {
+                      "type": "array",
+                      "max_items": 200,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "group_id": {"type": "string", "required": true, "max_length": 128},
+                          "admin_users": {"type": "string", "required": true, "max_length": 4000}
+                        }
+                      }
+                    }
+                  }
+                },
+                "llm": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {"type": "boolean"},
+                    "model": {"type": "string", "max_length": 128},
+                    "temperature": {"type": "number", "minimum": 0, "maximum": 2},
+                    "max_tokens": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                    "fallback_reply": {"type": "string", "max_length": 4000}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "add_item": {
+          "api": "feed_webui_add_item",
+          "parameters": {
+            "name": {"type": "string", "required": true, "max_length": 128},
+            "price": {"type": "integer", "required": true, "minimum": 0, "maximum": 9007199254740991},
+            "bonus": {"type": "number", "required": true},
+            "group_id": {"type": "string", "max_length": 128},
+            "emoji": {"type": "string", "max_length": 32},
+            "description": {"type": "string", "max_length": 1000}
+          }
+        },
+        "archive_item": {
+          "api": "feed_webui_archive_item",
+          "confirmation": "确认下架当前道具？它将不能购买，但已购买的库存不受影响。",
+          "parameters": {
+            "item_id": {"type": "integer", "required": true, "minimum": 1},
+            "name": {"type": "string", "required": true},
+            "group_id": {"type": "string", "max_length": 128}
+          }
+        },
+        "item_bonus": {
+          "api": "feed_webui_item_bonus",
+          "parameters": {
+            "item_id": {"type": "integer", "required": true, "minimum": 1},
+            "name": {"type": "string", "required": true},
+            "bonus": {"type": "number", "required": true},
+            "group_id": {"type": "string", "max_length": 128}
+          }
+        },
+        "satiety": {
+          "api": "feed_webui_satiety",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "value": {"type": "number", "required": true, "minimum": 0, "maximum": 100}
+          }
+        },
+        "points": {
+          "api": "feed_webui_points",
+          "confirmation": "确认调整当前群中该成员的积分？扣减后的余额最低为 0。",
+          "parameters": {
+            "user_id": {"type": "string", "required": true, "max_length": 128},
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "amount": {"type": "integer", "required": true, "minimum": -9007199254740991, "maximum": 9007199254740991}
+          }
+        },
+        "reset_sign": {
+          "api": "feed_webui_reset_sign",
+          "confirmation": "确认重置该成员在当前群的累计签到、连续签到和最后签到时间？现有积分不会扣除。",
+          "parameters": {
+            "user_id": {"type": "string", "required": true, "max_length": 128},
+            "group_id": {"type": "string", "required": true, "max_length": 128}
+          }
+        },
+        "grant": {
+          "api": "feed_webui_grant",
+          "confirmation": "确认启用填写的群并授予该成员投喂管理权限？",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "user_id": {"type": "string", "required": true, "max_length": 128}
+          }
+        },
+        "group_authorization": {
+          "api": "feed_webui_group_authorization",
+          "confirmation": "确认更改当前群的投喂授权状态？停用后会停止响应群指令和发送求投喂，已保存的权限和数据不变。",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "suspended": {"type": "boolean", "required": true}
+          }
+        },
+        "qq_admin_management": {
+          "api": "feed_webui_qq_admin_management",
+          "confirmation": "确认修改当前群的 QQ 群主和管理员投喂权限？",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 19},
+            "mode": {"type": "string", "required": true, "choices": ["inherit", "allow", "deny"]}
+          }
+        },
+        "revoke": {
+          "api": "feed_webui_revoke",
+          "confirmation": "确认取消该成员在指定群的管理授权？不会停用本群投喂。",
+          "parameters": {
+            "group_id": {"type": "string", "required": true, "max_length": 128},
+            "user_id": {"type": "string", "required": true, "max_length": 128}
+          }
+        }
+      }
+    }
+  ]
+}
