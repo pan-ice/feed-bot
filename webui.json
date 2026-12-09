@@ -7,7 +7,7 @@
       "title": "投喂管理",
       "description": "群状态与独立规则、商店、成员记录、群授权和基础配置",
       "placement": "sidebar",
-      "icon": "list",
+      "icon": "settings",
       "mode": "custom",
       "entry": "webui/index.html",
       "layout": "viewport",

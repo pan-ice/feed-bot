@@ -666,12 +666,18 @@
     const modes = { inherit: qqAdminDefaultLabel(), allow: '单独允许', deny: '单独禁止' };
     const groups = state.info.groups.filter((group) => (group.enabled || group.suspended)
       && `${group.name} ${group.id}`.toLocaleLowerCase().includes(search));
-    showTable('group-access', ['群聊', '状态', '手动授权的管理员', 'QQ 群角色配置'], groups.map((group) => [
-      button(groupLabel(group), () => {
+    showTable('group-access', ['群名', '群号', '状态', '手动授权的管理员', 'QQ 群角色配置'], groups.map((group) => {
+      const groupName = group.name || '未获取群名';
+      const groupButton = button(groupName, () => {
         window.scrollTo(0, 0);
         chooseGroup(group.id);
-      }), groupStatus(group), group.admins.join('、') || '无', isQQGroup(group) ? modes[qqAdminMode(group)] : '—',
-    ]), search ? '没有匹配的已授权群。' : '没有已授权的群。');
+      });
+      groupButton.setAttribute('aria-label', `${groupName}（${group.id}）`);
+      return [
+        groupButton, group.id, groupStatus(group), group.admins.join('、') || '无',
+        isQQGroup(group) ? modes[qqAdminMode(group)] : '—',
+      ];
+    }), search ? '没有匹配的已授权群。' : '没有已授权的群。');
   }
 
   async function refresh() {

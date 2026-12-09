@@ -15,6 +15,12 @@
     "documentation": "https://github.com/pan-ice/feed-bot/blob/main/README.md",
     "issues": "https://github.com/pan-ice/feed-bot/issues"
   },
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "icon.png"
+    }
+  },
   "host_application": {
     "min_version": "1.0.0",
     "max_version": "1.99.99"
